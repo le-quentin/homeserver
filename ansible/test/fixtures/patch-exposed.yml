@@ -1,0 +1,21 @@
+services:
+  navidrome:
+    cpu_shares: 2048
+    restart: always
+    container_name: navidrome
+    networks:
+      - traefik
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: "traefik"
+      traefik.http.routers.navidrome.rule: "Host(`navidrome.home.example`)"
+      traefik.http.services.navidrome.loadbalancer.server.port: "4533"  # internal port
+      traefik.http.routers.navidrome.middlewares: "security-headers@file"
+      monitoring.logs.enabled: "true"
+      monitoring.logs.app_name: "navidrome"
+
+      
+networks:
+  traefik:
+    external: true
+

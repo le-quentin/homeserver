@@ -11,6 +11,8 @@ homelab_app_full_dns_name: "{{ homelab_app_name }}.{{ homelab_app_apps_domain }}
 homelab_app_url: "http://{{ homelab_app_full_dns_name }}"
 homelab_app_cpu_shares: 1024
 homelab_app_traefik_network: traefik
+# false: no Traefik route to the app (homelab_app_internal_port and homelab_app_apps_domain are then not needed)
+homelab_app_exposed: true
 homelab_app_volume_names: []
 homelab_app_compose_template: "./compose.yml.j2"
 homelab_app_backups_rclone_conf: "./resources/backups/rclone.conf"

@@ -13,6 +13,16 @@
       - volume: app-data
         cron: "55 6 * * *"
     homelab_app_vpn_enabled: true
+  pre_tasks:
+    # Before the role restarts the container: slskd does not create its downloads folder, and docker
+    # would create it owned by root
+    - name: Ensure slskd's downloads folder exists
+      become: true
+      ansible.builtin.file:
+        path: /mnt/media/downloads/soulseek
+        state: directory
+        owner: 1000
+        group: 1000
   post_tasks:
     # Ensure download dirs have the correct owner
     - name: "Fix {{ item }} permissions"

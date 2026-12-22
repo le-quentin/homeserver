@@ -11,6 +11,8 @@ None.
 Role Variables
 --------------
 
+- `homelab_app_exposed` (default `true`): whether Traefik routes `<name>.<homelab_app_apps_domain>` to the port `homelab_app_internal_port` of the app's main service. When `false`, the main service stays on the Traefik network (to reach the other apps by their container name, and be reached by them) with `traefik.enable: "false"` and no router nor service label, and `homelab_app_internal_port` and `homelab_app_apps_domain` are not needed. For an app with nothing to look at, such as `playbooks/apps/beets`. Checked by `test/check_app_exposure.sh`.
+
 Dependencies
 ------------
 

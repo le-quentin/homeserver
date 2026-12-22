@@ -1,6 +1,6 @@
 # Singles ingestion: a track downloaded with slskd files itself into the singles library
 
-Status: Phase 1 done, Phase 2 not started. Reviewed: 2026-12-22, 399207930f6c
+Status: Phase 1 done, Phase 2 done (not deployed: the by-hand setup and the first import are the user's). Reviewed: 2026-12-22, 399207930f6c
 
 ## Why
 
@@ -154,6 +154,15 @@ Docs: the app's README (item 8); the role's README (`homelab_app_exposed`); `REA
 Done when: from `ansible/`, `ansible-playbook -i inventories/prod --syntax-check playbooks/all.yaml` passes; `test/check_app_exposure.sh`, `test/check_singles_import.sh`, `test/check_vpn_watchdog.sh`, `test/check_backup_excludes.sh`, `test/check_vpn_keys.sh` and `test/check_adguard_user_rules.sh` print their OK lines; `grep -rn "mnt/media/downloads" playbooks` shows `downloads/soulseek` in the mounts of slskd, picard and beets and in slskd's new `pre_tasks` entry, slskd's existing `post_tasks` path `/mnt/media/downloads` as it was, and the six other apps' mounts unchanged (lidarr, lidarr-plugins, radarr, sonarr, prowlarr, qbittorrent); `git diff master --stat` touches no `secrets.yaml`; the docs above are written. The Vagrant part of `run_all.sh` is not run (its inventory is stale, a known TODO).
 
 By hand (the user, before and at the first deployment; also written in the app's README and the backlog): in slskd's UI, add an API key (`web.authentication.api_keys.<name>.key`, 16 to 255 characters, the default read-only role is enough) and check that `directories.downloads` is `/downloads`; in Navidrome, create an admin account for the import; put `beets_slskd_api_key`, `beets_navidrome_user`, `beets_navidrome_password` in `inventories/prod/group_vars/servarr/secrets.yaml` (and in `staging`'s when that inventory is deployed); deploy `setup_apps_host.yaml`, then slskd, picard and beets (or `all.yaml`); then download one track in slskd and see it, within about 15 minutes, in Navidrome under a single "Various Tracks", gone from the downloads folder; download an album and see it left in place. The change is not reported done before the user has seen the first import.
+
+> Done as planned, with these differences:
+> - Item 2: the three files and the env template are given to `copy` and `template` by a path relative to the playbook (`./config.yaml`), as the role's default does for `compose.yml.j2`, not through `playbooks_root` as `vpn-watchdog/main.yaml` does: `project_root` is the absolute path of the main checkout, so `playbooks_root` would deploy that checkout's files from any other one.
+> - Item 3: the three secrets are written between single quotes in `singles-import.env`, and the playbook's assert also refuses a single quote in any of them: compose expands `$` in an unquoted value of an `env_file`. Read in compose's documentation, not tried against compose here. The template also sets `RETRY_FILE=/config/singles-import.retry`; `VERDICTS_FILE` is left at its default in `/tmp` (lost at a restart, each verdict is then logged once more).
+> - Item 1: the fixture's domain is `home.example`, not the real one. The check of the non-exposed patch compares the whole parsed patch with the expected one, with a second service to cover its labels.
+> - Item 6: the symlinks are created with no owner given (the plan gives one for the folders only).
+> - Seen, not changed: with `all.yaml`, Picard is deployed before slskd and now mounts `downloads/soulseek`: on the first deployment docker creates the folder as root before slskd's `pre_tasks` entry sets its owner. Written in the backlog's by-hand checks.
+> - The music folders' tasks were tried on a temporary folder of the controller (missing ones created, an existing folder's mode and an existing link's other target left alone); no committed check, the plan asks for none.
+> - After review: the assert on the secrets also refuses a backslash and a line break, which compose would not read as they are in the single-quoted env file; the task creating the links ignores its error in check mode, where the folder a link points to was only pretended to be created; the README says that `docker restart beets` picks the new files up after a deployment that failed part-way.
 
 ## Order and dependencies
 

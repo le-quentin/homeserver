@@ -12,6 +12,7 @@ ansible-playbook -i "$PROJECT_DIR/inventories/prod" --syntax-check "$PROJECT_DIR
 "$SCRIPT_DIR/check_singles_import.sh"
 "$SCRIPT_DIR/check_adguard_user_rules.sh"
 "$SCRIPT_DIR/check_backup_excludes.sh"
+"$SCRIPT_DIR/check_app_exposure.sh"
 set +e
 
 vagrant destroy -f --no-tty
