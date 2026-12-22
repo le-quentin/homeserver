@@ -1,6 +1,6 @@
 # Singles ingestion: a track downloaded with slskd files itself into the singles library
 
-Status: not started. Reviewed: 2026-12-22, 399207930f6c
+Status: Phase 1 done, Phase 2 not started. Reviewed: 2026-12-22, 399207930f6c
 
 ## Why
 
@@ -119,6 +119,16 @@ Docs: `ansible/playbooks/apps/beets/README.md`, the as-built part this phase kno
 Done when: `ansible/test/check_singles_import.sh` and `ansible/test/check_vpn_watchdog.sh` print their OK line; `ansible/test/check_beets_singles_tags.sh` prints its OK line (its output is quoted in the report); `sh -n ansible/playbooks/apps/beets/singles-import.sh` passes; `ansible-playbook -i inventories/prod --syntax-check playbooks/all.yaml` passes, run from `ansible/` (where `ansible.cfg` is read); the README and the three decisions exist; `git status` shows no `secrets.yaml` touched by the phase.
 
 By hand: nothing.
+
+> Done as planned, with these differences:
+> - Item 4: none of the four mechanisms listed clears a `RELEASEDATE` / `TDRL` or `ALBUMVERSION` tag carried by the source file, which beets does not know: `set_fields` alone cannot clear anything (an empty value becomes the track's name, a number 0), `beet modify` and `import.from_scratch` leave those tags and write `0` for the numbers. Kept: `set_fields` (the two set fields) plus `zero` (the cleared fields, `mb_albumartistids` included) plus the `scrub` plugin, which empties the file's tags and writes beets' own back, embedded cover included. `from_scratch` is not used. To be confirmed by the user: `scrub` was not in the list.
+> - Item 2: `beet -c /singles/config.yaml` on top of the image's default, as preferred. `config.yaml` also sets `library`, `import.resume: no`, the `comp` and `albumtype_soundtrack` path formats and beets' own `replace` list, to neutralise the image's default (which would strip some accents from file names).
+> - Item 3: the check imports two recordings (an mp3 and a flac, to cover ID3 and Vorbis tags) and fails, saying so, when MusicBrainz does not answer a lookup.
+> - Item 5: `VERDICTS_FILE` (default `/tmp/singles-import.verdicts`) holds the last verdicts, to log only the changes. What beet says is logged except the lines it repeats at every pass for files already tried.
+> - `incremental` holds for skipped singletons and for duplicates: no list of tried paths in the script.
+> - After review: a MusicBrainz error (`Error searching ` or `Error in 'MusicBrainz` in beet's output) now keeps a marker (`RETRY_FILE`, to be under `/config` in Phase 2) and the next pass runs `beet import` with `-I`; it is dropped after a pass without the error.
+> - After review: a folder is also an album when one `(username, directory)` lists more than `MAX_SINGLES` distinct audio files in slskd, whatever their state (accepted: more than 4 singles from one peer's same folder wait until the transfers are cleared in slskd); failed transfers are cancelled by a success of the same file name from any peer.
+> - After review: `zero` also clears `albumartists`, the album artist's sort name and credit; the README says what `scrub` loses and that it is not atomic, that dot folders are not looked at, and that the history is keyed by path.
 
 ## Phase 2: deployment by Ansible (beets, slskd's folder, Picard's mount, the music folders)
 
