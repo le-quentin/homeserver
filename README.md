@@ -14,6 +14,7 @@ Requirements:
 - Install git-crypt
 - Make sure you have the GPG key in your keyring (passwords are encrypted via git-crypt)
 - Install [mise](https://mise.jdx.dev/installing-mise.html) for dependencies management
+- To run the checks (`ansible/test/run_all.sh`): `jq` and docker on the controller
 
 Unlock the repository's secrets with:
 

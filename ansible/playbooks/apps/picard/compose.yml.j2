@@ -4,6 +4,8 @@ services:
     volumes:
       - picard-config:/config:rw
       - /mnt/media/Musique:/storage:rw
+      # What the singles import left in place (see playbooks/apps/beets/README.md)
+      - /mnt/media/downloads/soulseek:/soulseek-downloads:rw
 volumes:
   picard-config:
     external: true

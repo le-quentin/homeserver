@@ -32,3 +32,44 @@
         opts: nfsvers=3,rw,async,hard,intr,timeo=600,retrans=5,rsize=1048576,wsize=1048576,_netdev,nofail
         state: mounted
         fstype: nfs
+    # The layout of the music library is declared here, and only what is missing is created: a path
+    # that exists is never given to a module that could change it (owner, mode, target, content).
+    - name: Look at the folders and the links of the music library
+      become: true
+      ansible.builtin.stat:
+        path: "/mnt/media/Musique/{{ item.path }}"
+        follow: false
+      loop:
+        - path: Albums
+        - path: Singles
+        - path: library
+        - path: library/Albums
+          link: ../Albums/
+        - path: library/Singles
+          link: ../Singles/
+      loop_control:
+        label: "{{ item.path }}"
+      register: music_library
+    - name: Create the folders of the music library that are missing
+      become: true
+      ansible.builtin.file:
+        path: "/mnt/media/Musique/{{ item.item.path }}"
+        state: directory
+        owner: 1000
+        group: 1000
+      when: item.item.link is not defined and not item.stat.exists
+      loop: "{{ music_library.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"
+    - name: Create the links of the music library that are missing
+      become: true
+      ansible.builtin.file:
+        path: "/mnt/media/Musique/{{ item.item.path }}"
+        src: "{{ item.item.link }}"
+        state: link
+      when: item.item.link is defined and not item.stat.exists
+      # In check mode the folder a link points to was only pretended to be created
+      ignore_errors: "{{ ansible_check_mode }}"
+      loop: "{{ music_library.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"

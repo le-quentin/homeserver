@@ -1,0 +1,21 @@
+services:
+  beets:
+    image: lscr.io/linuxserver/beets:2.15.0-ls366
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/Paris
+    # The URLs and the credentials of the import pass (see singles-import.sh)
+    env_file: ./singles-import.env
+    volumes:
+      # beets' library, its history of the files already tried and its import log
+      - beets-config:/config
+      - /mnt/media/Musique/Singles:/music
+      - /mnt/media/downloads/soulseek:/downloads
+      - ./config.yaml:/singles/config.yaml:ro
+      - ./singles-import.sh:/singles/singles-import.sh:ro
+      # A custom service of the linuxserver image: runs the import pass in a loop, restarted if it exits
+      - ./singles-import.service:/custom-services.d/singles-import:ro
+volumes:
+  beets-config:
+    external: true

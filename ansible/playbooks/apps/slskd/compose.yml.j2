@@ -43,7 +43,9 @@ services:
     volumes:
       - slskd-app-data:/app
       - /mnt/media/Musique:/data
-      - /mnt/media/downloads:/downloads
+      # slskd's own configuration (/app/slskd.yml, edited from its UI) wins over environment variables:
+      # the mount is what sets where it downloads. The folder must exist, owned by uid 1000 (see main.yaml).
+      - /mnt/media/downloads/soulseek:/downloads
       - /soulseek-downloads:/incomplete
     depends_on:
       vpn-client:

@@ -41,6 +41,8 @@
   ansible.builtin.import_playbook: "./apps/picard/main.yaml"
 - name: slskd
   ansible.builtin.import_playbook: "./apps/slskd/main.yaml"
+- name: beets (singles import, after slskd which creates the downloads folder)
+  ansible.builtin.import_playbook: "./apps/beets/main.yaml"
 - name: Remove slsk-batchdl (one-off cleanup, delete once run)
   ansible.builtin.import_playbook: "./slsk_batchdl.yaml"
 - name: VPN watchdog (after the VPN apps)

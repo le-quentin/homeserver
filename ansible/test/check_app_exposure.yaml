@@ -1,0 +1,62 @@
+# Renders the compose patch of the homelab-app role for an exposed app and for one that is not
+# (homelab_app_exposed), without connecting to the hosts, and checks what the second one holds.
+# Usage: see check_app_exposure.sh
+- name: Render the compose patch of an exposed app and of one that is not
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ playbook_dir }}/../roles/homelab-app/defaults/main.yml"
+  vars:
+    workdir: "{{ lookup('env', 'EXPOSURE_TEST_DIR') }}"
+    patch_template: "{{ playbook_dir }}/../roles/homelab-app/templates/patch.yml.j2"
+  tasks:
+    # Navidrome's variables (playbooks/apps/navidrome/main.yaml), with a domain that is not the real one
+    - name: Render the patch of an exposed app
+      ansible.builtin.template:
+        src: "{{ patch_template }}"
+        dest: "{{ workdir }}/patch-exposed.yml"
+        mode: "0600"
+      vars:
+        homelab_app_name: navidrome
+        homelab_app_cpu_shares: 2048
+        homelab_app_apps_domain: home.example
+        homelab_app_internal_port: 4533
+        homelab_app_services: []
+    # Neither a domain nor a port: a patch that still needs one of them fails to render
+    - name: Render the patch of an app that is not exposed
+      ansible.builtin.template:
+        src: "{{ patch_template }}"
+        dest: "{{ workdir }}/patch-not-exposed.yml"
+        mode: "0600"
+      vars:
+        homelab_app_name: beets
+        homelab_app_exposed: false
+        homelab_app_cpu_shares: 512
+        homelab_app_services: [sidecar]
+    - name: Check the patch of the app that is not exposed
+      ansible.builtin.assert:
+        that:
+          - not_exposed == expected
+        fail_msg: "The patch of an app that is not exposed is {{ not_exposed }}, expected {{ expected }}"
+        quiet: true
+      vars:
+        not_exposed: "{{ lookup('file', workdir ~ '/patch-not-exposed.yml') | from_yaml }}"
+        expected:
+          services:
+            beets:
+              cpu_shares: 512
+              restart: always
+              container_name: beets
+              networks: [traefik]
+              labels:
+                traefik.enable: "false"
+                monitoring.logs.enabled: "true"
+                monitoring.logs.app_name: beets
+            sidecar:
+              labels:
+                monitoring.logs.enabled: "true"
+                monitoring.logs.app_name: beets
+          networks:
+            traefik:
+              external: true

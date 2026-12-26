@@ -1,0 +1,63 @@
+# beets' configuration for the import of singles (see README.md). Not a template: it holds no secret.
+# Given to beet with -c, on top of the image's own /config/config.yaml: every setting of that file that
+# would change the result is set again here (test/check_beets_singles_tags.sh runs on top of it too).
+
+directory: /music
+library: /config/musiclibrary.blb
+
+# Replaces the image's list (fetchart, embedart, convert, scrub, replaygain, lastgenre, chroma, web).
+# musicbrainz must be named as soon as the list is set.
+# zero and scrub: the tagging rule, below.
+plugins: musicbrainz zero scrub
+
+import:
+    move: yes
+    copy: no
+    write: yes
+    quiet: yes
+    # No strong match: the file is skipped and stays in the downloads folder, for Picard
+    quiet_fallback: skip
+    # Each file tried is recorded, the skipped ones too: a pass does not look them up again
+    incremental: yes
+    incremental_skip_later: no
+    resume: no
+    # Already in the library (same artist and title): the new file stays in the downloads folder
+    duplicate_action: skip
+    log: /config/import.log
+    # The tagging rule of a single, first part: what is set (the rest is at the end of this file)
+    set_fields:
+        albumartist: Various Artists
+        album: Various Tracks
+
+# Every single goes to the same folder. comp and albumtype_soundtrack come from the image's file,
+# where they would send a file flagged as a compilation or a soundtrack elsewhere.
+paths:
+    singleton: Various Tracks/$artist - $title
+    default: Various Tracks/$artist - $title
+    comp: Various Tracks/$artist - $title
+    albumtype_soundtrack: Various Tracks/$artist - $title
+
+# beets' own list, in place of the image's, which also strips some accents (é to e) from file names
+replace:
+    '[<>:\?\*\|]': _
+    '\"': _
+    '[\\/]': _
+    '^\.': _
+    '\.$': _
+    '[\x00-\x1f]': _
+    '^-': _
+    '\s+$': ''
+    '^\s+': ''
+
+# The tagging rule of a single, second part: what is cleared, so that Navidrome sees one album
+# (it tells albums apart by the album's MusicBrainz identifier, else by the album artist's, the
+# album's name and version, and the release date). set_fields cannot clear a field.
+# zero clears the fields beets knows, in its library too.
+zero:
+    fields: mb_albumid mb_albumartistid mb_albumartistids albumdisambig year month day track tracktotal disc disctotal albumartists albumartist_sort albumartists_sort albumartist_credit albumartists_credit
+    update_database: true
+
+# scrub empties the file's tags and writes beets' own back, cover included: it removes the tags beets
+# does not know and Navidrome reads (RELEASEDATE or TDRL, ALBUMVERSION), which zero cannot.
+scrub:
+    auto: yes

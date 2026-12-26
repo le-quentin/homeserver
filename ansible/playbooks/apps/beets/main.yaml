@@ -1,0 +1,81 @@
+- name: "Deploy beets (files the singles downloaded with slskd into the music library)"
+  hosts: servarr
+  roles:
+    - homelab-app
+  vars:
+    homelab_app_name: beets
+    # Nothing to look at: no Traefik route (the image's own web UI keeps running, unreachable)
+    homelab_app_exposed: false
+    homelab_app_cpu_shares: 512
+    homelab_app_volume_names:
+      - config
+    homelab_app_backups:
+      - volume: config
+        cron: "20 6 * * *"
+    # The files below are mounted one by one into the container, which reads them when it starts: a
+    # change of any of them recreates it. Not by a handler: one notified in pre_tasks runs before the
+    # role, when compose.yml does not exist yet on a first deployment.
+    homelab_app_force_recreate: >-
+      {{ beets_config_file is changed or beets_script_file is changed
+         or beets_service_file is changed or beets_env_file is changed }}
+  pre_tasks:
+    - name: Check the slskd API key and the Navidrome account of the import are set
+      ansible.builtin.assert:
+        that:
+          - beets_slskd_api_key is defined and beets_slskd_api_key | length > 0 and beets_slskd_api_key != 'TODO'
+          - beets_navidrome_user is defined and beets_navidrome_user | length > 0 and beets_navidrome_user != 'TODO'
+          - beets_navidrome_password is defined and beets_navidrome_password | length > 0 and beets_navidrome_password != 'TODO'
+          # Each is written between single quotes in singles-import.env, so that compose reads it as it is
+          # nor a backslash or a line break, which compose would not read as they are either
+          - >-
+            (beets_slskd_api_key ~ beets_navidrome_user ~ beets_navidrome_password) is not search("['\\\\\n]")
+        fail_msg: >-
+          Create the slskd API key and the Navidrome account of the import (see playbooks/apps/beets/README.md)
+          and put beets_slskd_api_key, beets_navidrome_user and beets_navidrome_password in
+          group_vars/servarr/secrets.yaml. None of them may hold a single quote, a backslash or a line break.
+        quiet: true
+    # As the role does it, which comes after: the files below need the folder first
+    - name: Ensure app config dir exists
+      become: true
+      ansible.builtin.file:
+        path: "{{ homelab_app_target_root_dir }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ homelab_app_admin_group }}"
+        mode: "{{ homelab_app_dir_mode }}"
+      changed_when: false # as in the role: reported at every run otherwise
+    - name: Copy beets' configuration
+      become: true
+      ansible.builtin.copy:
+        src: ./config.yaml
+        dest: "{{ homelab_app_target_root_dir }}/config.yaml"
+        group: "{{ homelab_app_admin_group }}"
+        mode: "{{ homelab_app_file_mode }}"
+      register: beets_config_file
+    - name: Copy the script of the import pass
+      become: true
+      ansible.builtin.copy:
+        src: ./singles-import.sh
+        dest: "{{ homelab_app_target_root_dir }}/singles-import.sh"
+        group: "{{ homelab_app_admin_group }}"
+        mode: "{{ homelab_app_file_mode }}"
+      register: beets_script_file
+    # Owned by root and executable, not writable by others: the image ignores a custom service that is not
+    - name: Copy the service that runs the import pass
+      become: true
+      ansible.builtin.copy:
+        src: ./singles-import.service
+        dest: "{{ homelab_app_target_root_dir }}/singles-import.service"
+        owner: root
+        group: root
+        mode: "0755"
+      register: beets_service_file
+    - name: Render the URLs and the credentials of the import pass (secret)
+      become: true
+      ansible.builtin.template:
+        src: ./singles-import.env.j2
+        dest: "{{ homelab_app_target_root_dir }}/singles-import.env"
+        owner: "{{ ansible_user }}"
+        group: "{{ homelab_app_admin_group }}"
+        mode: "0640"
+      register: beets_env_file
