@@ -29,6 +29,18 @@ import:
         albumartist: Various Artists
         album: Various Tracks
 
+# More candidates than beets' 5: MusicBrainz often holds several entries of one song, and the one that
+# carries the file's own title is not always among the first five.
+musicbrainz:
+    search_limit: 40
+
+# A match is taken from 70 % of similarity (a distance of 0.30; beets' default, 0.04, asks for 96 %): a
+# track filed under an imperfect entry is corrected in Picard, one left in the downloads folder has to be
+# filed by hand. At this level another artist passes when the title and the length agree, which happens
+# only when MusicBrainz does not hold the recording.
+match:
+    strong_rec_thresh: 0.30
+
 # Every single goes to the same folder. comp and albumtype_soundtrack come from the image's file,
 # where they would send a file flagged as a compilation or a soundtrack elsewhere.
 paths:
