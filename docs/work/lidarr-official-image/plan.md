@@ -1,6 +1,6 @@
 # Lidarr on the official image
 
-Status: Phase 1 done, Phase 2 not started. Reviewed: 2026-12-27, 3bbe354bda16
+Status: Phase 1 done, Phase 2 done. Reviewed: 2026-12-27, 3bbe354bda16
 
 ## Why
 
@@ -128,6 +128,8 @@ Docs: `ansible/playbooks/apps/lidarr/README.md` (item 5) is the as-built descrip
 Done when: from `ansible/`, with the `PATH` above: `ansible-playbook -i inventories/prod --syntax-check playbooks/all.yaml`, `--syntax-check playbooks/apps/lidarr/main.yaml` and `--syntax-check playbooks/lidarr_plugins.yaml` pass; `./test/check_backup_excludes.sh`, `./test/check_restore_snapshot.sh` and `./test/check_app_exposure.sh` end with their OK lines; `git grep -n --untracked "blampe\|quickfix" -- . ':!playbooks/apps/lidarr/README.md'` returns nothing, and `git grep -n --untracked "lidarr-plugins" -- .` returns only `playbooks/lidarr_plugins.yaml`, its import in `apps_host.yaml` (the import's `name:` line: its path, `./lidarr_plugins.yaml`, has an underscore and does not match) and Lidarr's README; `git grep -n --untracked "volume" -- playbooks/lidarr_plugins.yaml` shows comments and messages only, no task (the paths are relative to `ansible/`, where these are run, as a pathspec of `git grep` is; `--untracked` because the play and the README are new files, which `git grep` does not read until they are staged); the rehearsal's result, or why it could not run, is in the README and in the report; the docs of items 5 to 7 are written. The report says plainly what was checked here (syntax, the repository's checks, the rehearsal on a fresh database) and what only the user's deployment will show.
 
 By hand: the whole migration, by the user, following `ansible/playbooks/apps/lidarr/README.md`: Lidarr starts on the new image; the library, the history and the settings are there; System > Plugins shows Tubifarry; an artist can be added; `lidarr-plugins` is gone from the host and its volume still there.
+
+> Done as planned, with these differences: the rows created in the rehearsal were saved disabled, since `forceSave=true` did not skip the connection test of an enabled indexer or download client (Lidarr 2.13.1.4678); a usenet download client was created beside the torrent ones. The rehearsal passed (2026-12-27): one migration, 80 to 81, no `Error parsing column`, the rows returned with their protocol. It showed less than the Decisions hoped: an indexer or a download client stores no protocol (it comes from its implementation); the database stores one in `Blocklist`, `DownloadHistory` and the delay profile's items, and the first two were empty. Lidarr's README says so. Both images were pulled for the rehearsal and removed after it. The one-off play removes a leftover container with `community.docker.docker_container`.
 
 ## Order and dependencies
 
