@@ -7,8 +7,10 @@ export RESTIC_CACHE_DIR="{{ homelab_app_backups_restic_cache_dir }}"
 export RCLONE_CONFIG_DIR="{{ homelab_app_backups_rclone_conf_target_dir }}"
 RESTORE_VOLUME="{{ homelab_app_name }}-{{ item.volume }}"
 TMP_RESTORE_VOLUME="${RESTORE_VOLUME}-restore"
+# Optional first argument: the snapshot to restore, the latest one when absent or empty
+SNAPSHOT="${1:-latest}"
 
-echo "[restic] Starting restore of volume '$RESTORE_VOLUME' for app '{{ homelab_app_name }}'"
+echo "[restic] Starting restore of volume '$RESTORE_VOLUME' for app '{{ homelab_app_name }}' from snapshot '$SNAPSHOT'"
 
 echo "[restic] Checking for available snapshots..."
 if ! docker run --rm \
@@ -28,7 +30,7 @@ echo "[restic] Creating temporary restore volume: $TMP_RESTORE_VOLUME"
 docker volume create "$TMP_RESTORE_VOLUME" >/dev/null
 
 # Perform restore
-echo "[restic] Restoring latest snapshot to temporary volume..."
+echo "[restic] Restoring snapshot '$SNAPSHOT' to temporary volume..."
 docker run --rm \
   -v "$TMP_RESTORE_VOLUME:/restore" \
   -v "$RCLONE_CONFIG_DIR:/root/.config/rclone:ro" \
@@ -37,7 +39,7 @@ docker run --rm \
   -e RESTIC_REPOSITORY \
   -e RESTIC_PASSWORD \
   homelab-restic-rclone:latest \
-  restore latest --target /restore
+  restore "$SNAPSHOT" --target /restore
 
 # Safely replace original volume
 echo "[restic] Replacing volume $RESTORE_VOLUME"
@@ -61,5 +63,5 @@ fi
 echo "[restic] Cleaning up temporary volume"
 docker volume rm "$TMP_RESTORE_VOLUME" >/dev/null
 
-echo "[restic] ✅ Restore complete for '{{ item.volume }}'"
+echo "[restic] ✅ Restore complete for '{{ item.volume }}' from snapshot '$SNAPSHOT'"
 

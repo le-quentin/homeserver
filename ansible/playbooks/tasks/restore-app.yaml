@@ -1,3 +1,6 @@
+# Usage, from ansible/:
+#   ANSIBLE_STDOUT_CALLBACK=default ansible-playbook -i inventories/prod playbooks/restore-app.yaml -e app=<name> [-e restore_volume=<volume> [-e restore_snapshot=<id>]]
+# ANSIBLE_STDOUT_CALLBACK=default because ansible.cfg's `dense` display prints no task result. See roles/homelab-app/README.md.
 - name: "Run restore task from homelab-app role"
   include_role:
     name: homelab-app
@@ -5,3 +8,4 @@
   vars:
     homelab_app_name: "{{ app }}"
     # restore_volume: config  # optional; omit to restore all
+    # restore_snapshot: 1a2b3c4d  # optional, with restore_volume only; omit to restore the latest snapshot

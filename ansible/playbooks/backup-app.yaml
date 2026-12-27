@@ -1,0 +1,16 @@
+# Backs up an app on demand, by running the backup script(s) its deployment wrote on the host for cron.
+# The app is stopped for the time of the backup, then restarted, by the script itself.
+# Usage, from ansible/:
+#   ANSIBLE_STDOUT_CALLBACK=default ansible-playbook -i inventories/prod playbooks/backup-app.yaml -e app=<name> [-e backup_volume=<volume>]
+# Without backup_volume, every backed up volume of the app. ANSIBLE_STDOUT_CALLBACK=default because
+# ansible.cfg's `dense` display prints no task result, so not restic's `snapshot <id> saved` line: the
+# identifier to give to restore-app.yaml as restore_snapshot. See roles/homelab-app/README.md.
+- name: "Back up an app data using restic, on demand"
+  hosts: apps_vm
+  tasks:
+    - name: "Run backup task from homelab-app role"
+      ansible.builtin.include_role:
+        name: homelab-app
+        tasks_from: restic_backup_app
+      vars:
+        homelab_app_name: "{{ app }}"

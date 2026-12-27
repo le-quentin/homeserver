@@ -1,0 +1,51 @@
+- name: "Find backup scripts"
+  ansible.builtin.find:
+    paths: "{{ homelab_app_target_root_dir }}"
+    patterns: "backup-*.sh"
+    file_type: file
+  register: backup_scripts
+- name: "Extract volume names from backup scripts"
+  set_fact:
+    backup_volumes_found: >-
+      {{ backup_scripts.files
+         | map(attribute='path')
+         | map('basename')
+         | map('regex_replace', '.*backup-(.+)\.sh$', '\1')
+         | sort
+         | list }}
+- name: "Keep the volume asked for, or every volume"
+  set_fact:
+    backup_volumes: >-
+      {{ backup_volumes_found
+         if (backup_volume is not defined or backup_volume == '')
+         else (backup_volumes_found | select('equalto', backup_volume | string) | list) }}
+- name: "Fail when there is no backup script to run"
+  when: backup_volumes | length == 0
+  ansible.builtin.fail:
+    msg: >-
+      No backup script to run for {{ homelab_app_name }}{{ (' and volume ' ~ backup_volume) if (backup_volume is defined and backup_volume != '') else '' }}:
+      {{ homelab_app_target_root_dir }} holds {{ ('backup scripts for ' ~ (backup_volumes_found | join(', '))) if backup_volumes_found else 'no backup-*.sh' }}.
+      The scripts are written by the app's deployment, for the volumes of its homelab_app_backups.
+
+# The script is the one cron runs, as the same user: it stops the app's container, backs up, applies
+# the retention and restarts the container by itself.
+- name: "Back up each volume"
+  become: false
+  changed_when: true
+  failed_when: false
+  ansible.builtin.command:
+    argv:
+      - "{{ homelab_app_target_root_dir }}/backup-{{ item }}.sh"
+  loop: "{{ backup_volumes }}"
+  register: backup_runs
+# restic's `snapshot <id> saved` line is the identifier a restore of this backup is given
+- name: "Show the output of each backup"
+  ansible.builtin.debug:
+    msg: "{{ (item.stdout_lines | default([])) + (item.stderr_lines | default([])) + ([item.msg] if (item.msg | default('')) else []) }}"
+  loop: "{{ backup_runs.results }}"
+  loop_control:
+    label: "{{ homelab_app_name }}/{{ item.item }}"
+- name: "Fail when a backup failed"
+  when: backup_runs.results | map(attribute='rc', default=1) | select('ne', 0) | list | length > 0
+  ansible.builtin.fail:
+    msg: "A backup of {{ homelab_app_name }} failed: see its output above."

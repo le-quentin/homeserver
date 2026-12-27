@@ -1,6 +1,6 @@
 # Lidarr on the official image
 
-Status: not started. Reviewed: 2026-12-27, 3bbe354bda16
+Status: Phase 1 done, Phase 2 not started. Reviewed: 2026-12-27, 3bbe354bda16
 
 ## Why
 
@@ -89,6 +89,8 @@ Docs: `ansible/roles/homelab-app/README.md`: a section on backups, the backup on
 Done when: from `ansible/`, with the `PATH` above: `ansible-playbook -i inventories/prod --syntax-check playbooks/all.yaml`, `ansible-playbook -i inventories/prod --syntax-check playbooks/restore-app.yaml -e app=lidarr` and `ansible-playbook -i inventories/prod --syntax-check playbooks/backup-app.yaml -e app=lidarr` pass; `./test/check_restore_snapshot.sh` ends with its OK line, after having been seen failing before item 1; `./test/check_backup_excludes.sh` and `./test/check_app_exposure.sh` still end with their OK lines; `git status` shows nothing changed outside the files of this phase (the git-crypt files aside); the three docs of the Docs line are written.
 
 By hand: nothing in this phase; the first real backup on demand and, if needed, the first restore of a named snapshot are steps of the procedure of Phase 2.
+
+> Done as planned, with these differences: with `backup_volume`, the backup tasks still list the `backup-*.sh` of the app's folder and keep the one asked for, so a volume with no script fails with the same clear message as an app with none; the check also covers an empty argument (restores `latest`); the fake `docker` is written again in `check_restore_snapshot.sh`, `check_backup_excludes.sh` untouched; the restore command is built with `argv`; the backlog's follow-up ends with an open question for the user (may the restore script delete its temporary volume at the start of each restore?).
 
 ## Phase 2: Lidarr on the official image, lidarr-plugins removed, the procedure
 

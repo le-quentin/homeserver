@@ -17,3 +17,9 @@ Follow-ups:
 - [ ] Clean the root of `/mnt/media/downloads` of slskd's old downloads: slskd no longer sees them.
 - [ ] Leftovers in `downloads/soulseek` (covers, `.nfo`, emptied folders, tracks that were not filed) are cleaned by hand. Open question for the user: may the import delete them? Their "pas de point 4" was read as a no.
 - [ ] The recursive `chown` of `/mnt/media/downloads` in slskd's playbook (`post_tasks`) walks the whole NFS folder at each deployment.
+
+## Backups
+
+Follow-ups:
+
+- [ ] A restore that fails leaves its temporary volume, `<app>-<volume>-restore`, on the host, and the restore script (`ansible/roles/homelab-app/templates/restic-restore.sh.j2`) does not empty it before the next restore. After an unknown snapshot identifier it is empty (restic fails before writing), so nothing follows. After a restore interrupted halfway, a second restore of another snapshot would be made on top of what the first left there, and the files of the first that the second does not hold would end up in the app's volume. Until the script removes it, delete the volume by hand after a failed restore (`docker volume rm <app>-<volume>-restore`). Open question for the user: may the restore script delete that volume on the host at the start of each restore?

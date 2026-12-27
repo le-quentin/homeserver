@@ -1,3 +1,9 @@
+- name: "Refuse a snapshot given without its volume"
+  when:
+    - restore_snapshot is defined and (restore_snapshot | string) != ''
+    - restore_volume is not defined or restore_volume == ''
+  ansible.builtin.fail:
+    msg: "restore_snapshot is given without restore_volume: a snapshot belongs to the repository of one volume, name it with -e restore_volume=<volume>. Nothing was stopped nor restored."
 - name: "Set fact for single volume to restore"
   when: restore_volume is defined and restore_volume != ''
   set_fact:
@@ -28,7 +34,11 @@
         state: absent
     - name: "Restore each volume"
       changed_when: true
-      ansible.builtin.command: "{{ homelab_app_target_root_dir }}/restore-{{ item }}.sh"
+      ansible.builtin.command:
+        # argv: the snapshot is one argument of the script, never read by a shell; none restores the latest
+        argv: >-
+          {{ [homelab_app_target_root_dir ~ '/restore-' ~ item ~ '.sh']
+             + ([restore_snapshot | string] if (restore_snapshot | default('') | string) != '' else []) }}
       loop: "{{ restore_volumes }}"
   always:
     - name: "Ensure app is started"

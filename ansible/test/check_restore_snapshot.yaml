@@ -1,0 +1,37 @@
+# Renders the backup and the restore script of each backed up volume of the given app, from the backups
+# declared in its playbook, without connecting to the hosts.
+# Usage: see check_restore_snapshot.sh
+- name: Render the restic backup and restore scripts
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    workdir: "{{ lookup('env', 'RESTORE_TEST_DIR') }}"
+    homelab_app_name: "{{ lookup('env', 'RESTORE_TEST_APP') }}"
+    # Nothing of the real backups is reachable from the rendered scripts
+    homelab_app_backups_rclone_remote: "test:/backups"
+    homelab_app_backups_restic_password: test
+    homelab_app_backups_webhook_url: ""
+    homelab_app_backups_restic_cache_dir: "{{ workdir }}/cache"
+    homelab_app_backups_rclone_conf_target_dir: "{{ workdir }}/rclone"
+    homelab_app_restic_stats_directory: "{{ workdir }}/stats"
+    homelab_app_backups_retention_daily: 7
+    homelab_app_backups_retention_weekly: 4
+    homelab_app_backups_retention_monthly: 3
+    homelab_app_backups_retention_yearly: 1
+  tasks:
+    - name: Read the backups declared in the playbook of the app
+      ansible.builtin.set_fact:
+        declared_backups: >-
+          {{ (lookup('file', playbook_dir ~ '/../playbooks/apps/' ~ homelab_app_name ~ '/main.yaml') | from_yaml)[0].vars.homelab_app_backups }}
+    - name: Render the backup and the restore script of each volume
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/homelab-app/templates/restic-{{ pair.1 }}.sh.j2"
+        dest: "{{ workdir }}/scripts/{{ pair.1 }}-{{ pair.0.volume }}.sh"
+        mode: "0700"
+      vars:
+        item: "{{ pair.0 }}" # the templates read the volume from the role's loop variable
+      loop: "{{ declared_backups | product(['backup', 'restore']) | list }}"
+      loop_control:
+        loop_var: pair
+        label: "{{ pair.1 }}-{{ pair.0.volume }}"
