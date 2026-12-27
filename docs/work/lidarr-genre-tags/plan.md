@@ -115,6 +115,17 @@ Done when: `python3 test/check_lidarr_genre_tags.py` passes; `sh test/check_lida
 
 By hand: none.
 
+> For phase 2, what the image check showed of mutagen 1.47.0 (python 3.14.11 in the image) that the Target did not foresee, each written in the script's header or the README:
+> - `save(v2_version=3, v23_sep=None)` alone does not keep a v2.3 tag as it was: on load mutagen turns the frames into their v2.4 form (`TYER` becomes `TDRC`) and the save writes them as they then are. The pass opens an MP3 a second time with `MP3(path, translate=False)`; with it the check finds every other frame unchanged.
+> - An M4A with a numeric `gnre` atom is read as its name (`Rock`) and, when written, the `gnre` atom is replaced by a text `©gen` atom: accepted by the Decisions, said in the README.
+> - A WAV is opened by mutagen (type `WAVE`) and skipped for its type; an MP3 with an ID3v1 tag alone is read as a tag of version 1.1 and skipped like a v2.2, byte for byte untouched (the check has one, `v1.mp3`, beyond the plan's list).
+> - A v2.3 genre joined by `/` (`Rock/soundtrack`) is one genre: after the pass the frame holds `Rock/soundtrack`, `OST`, `Soundtrack` (the first Risk, now asserted by the check).
+> - The image check's second pass runs with the state file removed, so that every file is read again and the rule is proven to change nothing on real files; with the state kept, the pass would read no file at all.
+>
+> For phase 2, how the fake Lidarr is reused: `python3 test/check_lidarr_genre_tags.py serve <data.json> <Lidarr's port> <Navidrome's port> <scans file>` serves the fast check's fake Lidarr and fake Navidrome on `127.0.0.1` until it is killed (`data.json`: `{"tags": [], "history": [], "trackfiles": []}` as the API gives them; the key is `fake-api-key`; the scans file gets one line a scan asked). The image check mounts that file as `/check/fakes.py` and starts it in the same container as the pass (`genre_pass` in `check_lidarr_genre_tags_image.sh`, with `in_check` for a container of the built image); its `trap` removes the folder and the image, so a second part must run before the end of the script. The fast check has no case on the Dockerfile's version yet: step 4 adds it whole.
+>
+> Choices taken where the Target was silent, for phase 2's "Operating" and the decisions doc: the summary line of a pass ends with `, N skipped` when files were skipped and with `(stopped before the end)` after a stop; a successful scan request logs nothing; a label that gives no genre (`genre-`) is recorded for its artist and no file is read; an album kept to try again is dropped when its artist has no genre any more or is handled as a whole in the same pass; a file that is gone, or that the system refuses, is a failure (tried again), while one mutagen cannot parse is skipped; a state file that cannot be written ends the pass with a log line; `genre-tags.py` is mode 0755 in the repository.
+
 ## Phase 2: The deployment (review)
 
 Scope: what makes the host run the pass: the service, the env file, the compose file, the playbook, the stop, "The way back", and the docs of the whole change. It changes `genre-tags.py` only if the container check shows a defect.

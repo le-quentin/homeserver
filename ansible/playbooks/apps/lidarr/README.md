@@ -8,6 +8,68 @@ Lidarr runs the official stable release with the LinuxServer image, `lscr.io/lin
 - **Backup**: the `config` volume, every day at 06:45; Lidarr is stopped for the time of it. `MediaCover` (artist and album images, downloaded again by Lidarr), `Backups` (Lidarr's own zips) and `logs` are left out: a restore does not bring them back. `plugins/` is in the backup (`test/check_backup_excludes.sh` checks that `plugins/TypNull` is kept). Backup on demand, restore and retention: `../../../roles/homelab-app/README.md`.
 - **Settings**: profiles, root folder, indexers, download clients, plugins and the metadata server are set in Lidarr's UI. Nothing of them is in the repository.
 
+## Genres from the artist's tags
+
+Not deployed yet: the pass (`genre-tags.py`) and its image (`Dockerfile`) are written and checked, but nothing runs them on the host, which still runs the official image as it is.
+
+The files of an artist get, as genres, the artist's Lidarr tags that start with `genre-`: Lidarr's tags are internal labels, never written to files, and Navidrome reads genres from the files only. A pass every 5 minutes (`genre-tags.py`, python with mutagen) writes the genre field of the files concerned, and nothing else of them. It runs in Lidarr's container, in an image derived from the official one (`Dockerfile`: the official image plus `py3-mutagen`).
+
+### The rule
+
+From a tag's label to a genre, mechanically (no genre is known to the code, the tag is the only source): the label starts with `genre-`, else it is ignored; the prefix is removed; the rest is cut at each `-`; an empty word is dropped; a word that starts with `_` loses that `_` and is written wholly in capitals; any other word gets a capital first letter, the rest left as it is (a `_` elsewhere is kept); the words are joined by one space; no word left gives no genre. Why the `_`: Lidarr stores a label in lower case, and its UI accepts only letters, digits, `-` and `_`.
+
+| Label | Genre |
+|---|---|
+| `genre-soundtrack` | `Soundtrack` |
+| `genre-_ost` | `OST` |
+| `genre-hip-hop` | `Hip Hop` |
+| `genre-_uk-garage` | `UK Garage` |
+| `genre-lo_fi` | `Lo_fi` |
+| `genre-trip--hop-` | `Trip Hop` |
+| `genre-` , `genre--` | none |
+| `ost`, `genres-x`, `mygenre-x` | ignored |
+
+The genres of an artist are the rule applied to its `genre-…` labels in the alphabetical order of the labels; two labels that give the same genre whatever the case give one, the first.
+
+A genre is added, never removed. For each genre of the artist, in that order: when the file has values equal to it whatever the case, the first is replaced by the tag's spelling at its place (`soundtrack` becomes `Soundtrack`) and the others are removed; otherwise the genre is added at the end. Every other genre of the file stays, in its order. A file that is already right is not written. Removing a tag from an artist removes nothing from its files.
+
+### What a pass does
+
+It never walks the library. The rules, also in the header of `genre-tags.py`:
+
+- **Lidarr is asked first**, with the API key, the port and the URL base of `/config/config.xml`: its tags with their artists (`GET /api/v1/tag/detail`) and its history (`GET /api/v1/history/since`). When it cannot be reached or answers anything unexpected, the pass does nothing at all and its state is not touched; the log says so when it starts and when it ends, not at every pass.
+- **An artist whose set of `genre-…` tags is not the one last applied to it** has all its files handled (`GET /api/v1/trackfile?artistId=`). The set is recorded only once every file is done, so an interrupted pass does the artist again, and rewrites nothing that is already right. A set that is now empty is recorded and nothing is read.
+- **An import or a retag of an artist that has genres** (the history records `trackFileImported` and `trackFileRetagged`) leads to its album, whose files are all handled (`GET /api/v1/trackfile?albumId=`): a retag by Lidarr removes the genre, and the pass puts it back. History is asked from the mark of the last complete pass moved back by 10 minutes, and a record is new when its `id` is above the last one handled: Lidarr dates a record before it inserts it, so a date alone could miss one. On its first pass ever, with no state, the mark is set to now and no record is handled: what was imported before is reached only through its artist's tags.
+- **A file modified less than 60 seconds ago waits for the next pass** (`SETTLE_SECONDS`): Lidarr may still be writing it, and two writers on one file is what damages it. An album imported in the last minute before a pass gets its genres at the pass after.
+- **Formats**: FLAC, MP3, M4A, Ogg Vorbis and Opus. A file of another type that mutagen opens (a WAV, say), or one it does not open, is logged once as skipped and left alone.
+- **An ID3 tag keeps its version**, and several genres are separate values of the genre frame in both versions. In an ID3v2.3 tag they are separated by a null: joined by `/`, mutagen's default, they would be read back as one genre, added again at every handling. An MP3 with no ID3 tag gets a v2.4 tag that holds the genre only; an ID3v1 tag that exists is updated, none is created or removed. An MP3 whose tag is neither v2.3 nor v2.4 (a v2.2, or an ID3v1 tag alone) is logged as skipped and left alone: mutagen saves only v2.3 and v2.4, so writing it would rewrite the whole tag in another version.
+- **A genre string is never split**: the genres of a file are the list mutagen gives. A v2.3 tag whose genres are one string joined by `/` (`Rock/soundtrack`) is one genre: the artist's genres are added beside it (`Rock/soundtrack`, `OST`, `Soundtrack`), and a genre equal to one inside the string is not replaced.
+- **A file that fails** is logged with its path, does not stop the others, and is tried again at the next pass: its artist stays out of the state, or its album goes into the list to try again. The same failure of the same file is logged once, not at every pass (kept in memory only: after a restart it is logged once more). An album Lidarr no longer knows is dropped. A path outside `/music` fails.
+- **The file being written is recorded in the state before the write and cleared after it.** mutagen writes in place: a pass killed in the middle of a write may leave a damaged file. The next pass then says `<path> may be damaged`, and tries its album again.
+- **A stop** (the container told to stop) is noticed between two files: the pass ends there, the mark in the history does not move, and what was finished is kept.
+- **When at least one file was written, Navidrome is asked for a scan** (`startScan` of the Subsonic API, with a salted token, never the password), with the account of the singles import (`../beets/README.md`), also after a stop. A failed request is logged and changes nothing else.
+
+The log goes to the container's output, each line starting with a UTC timestamp: one line for a pass that wrote, failed, skipped or left files waiting (`3 artist(s), 2 album(s): 41 file(s) written, 0 failed, 2 waiting`, with `, 2 skipped` and `(stopped before the end)` when it applies), one line a failed or a skipped file, and nothing for a pass with nothing to do.
+
+What mutagen does that is worth knowing, seen in the image (python 3.14.11, mutagen 1.47.0) with `test/check_lidarr_genre_tags_image.sh`:
+
+- When it loads an ID3v2.3 tag, mutagen turns its frames into their v2.4 form in memory (`TYER` becomes `TDRC`), and saving as v2.3 writes them as they then are. The pass loads an MP3 without that translation (`translate=False`), so that a v2.3 tag is saved with the frames it had.
+- A genre given by its ID3 number (`(17)` in an MP3, the numeric `gnre` atom in an M4A) is read as its name (`Rock`), and written back as that name when the file is written for a genre to add: in an M4A, the `gnre` atom is then replaced by a text atom (`©gen`). A file that needs no genre is not written, and keeps its number.
+- The genre frame mutagen writes in a v2.3 tag that had one keeps its encoding; in the tag it adds to a tagless MP3 it is UTF-8.
+
+### The state
+
+`/config/genre-tags.json`, in the `lidarr-config` volume: `{"version": 1, "history": {"since": "<ISO UTC>", "last_id": 0}, "artists": {"<artistId>": ["genre-_ost", "genre-soundtrack"]}, "retry_albums": [{"artistId": 1, "albumId": 2}], "writing": null}`. `history` is the mark (the time the last complete pass started, and the highest history `id` seen); `artists` the set of `genre-…` labels last applied to each artist; `retry_albums` the albums with a file that failed or waited; `writing` is `null`, or the file being written as `{"path": "/music/…", "artistId": 1, "albumId": 2}`. It is written by a temporary file renamed over it. A state file that cannot be read as this ends the pass with nothing done and a log line: the pass never guesses a state. Deleting the file makes the next pass a first one: every artist that has `genre-…` tags is handled again, and nothing that is already right is rewritten.
+
+The script: `genre-tags.py [loop|once]`. Its variables: `NAVIDROME_URL`, `NAVIDROME_USER`, `NAVIDROME_PASSWORD`, required; optional, with their defaults: `LIDARR_CONFIG=/config/config.xml`, `LIDARR_URL` (empty: `http://localhost:<Port><UrlBase>` from `config.xml`), `MUSIC_DIR=/music`, `STATE_FILE=/config/genre-tags.json`, `INTERVAL=300`, `SETTLE_SECONDS=60`, `STARTUP_WAIT=60`. In `loop` mode it waits `STARTUP_WAIT` (the service starts with the container, before Lidarr answers), runs a pass, waits `INTERVAL`, and again: passes never overlap, and a stop during a wait exits at once.
+
+### Checks
+
+From `ansible/`:
+
+- `python3 test/check_lidarr_genre_tags.py`: the rule and the decisions of the pass, with a fake Lidarr and a fake Navidrome on `127.0.0.1` and faked files (mutagen is not on the controller); the standard library only; listed in `test/run_all.sh`.
+- `sh test/check_lidarr_genre_tags_image.sh`: the real pass in the image the `Dockerfile` builds, on throwaway files of every format (made with the ffmpeg of the beets image), against the same fake Lidarr: the genres expected, every other tag, the embedded cover, the version of each ID3 tag and the audio unchanged, the files not handled untouched, and a second pass that writes nothing. It needs docker and the internet (the build downloads `py3-mutagen`), so it is run by hand, after a change of the two functions of `genre-tags.py` that touch the files (`read_genres`, `write_genres`), of the `Dockerfile` or of the image's version. It builds the image as `homelab-lidarr-check` and removes it at its end.
+
 
 ## Migrated from the quick-fix image
 
