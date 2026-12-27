@@ -26,18 +26,14 @@ Follow-ups:
 
 ## Lidarr on the official image
 
-To do by hand (the detail is in `ansible/playbooks/apps/lidarr/README.md`):
+The migration was done on 2026-12-27 (`ansible/playbooks/apps/lidarr/README.md` says what it showed).
 
-- [ ] Follow the migration procedure of that README, step by step. Warning: once this change is merged, any deployment that includes Lidarr (`all.yaml`, `apps_host.yaml`, `servarr.yaml`, Lidarr's own playbook) migrates its database one way. Run none before the two backups of the procedure (Lidarr's own zip, downloaded, and the fresh backup on demand, its snapshot identifier written down).
-- [ ] Lidarr starts on the new image: System > Status shows 3.1.6.5079, and `docker logs lidarr` shows no `Error parsing column` and no failed migration.
-- [ ] The library, the history and the settings are there (artists, download clients, indexers, the root folder `/music`).
-- [ ] System > Plugins shows Tubifarry.
-- [ ] An artist can be added.
-- [ ] `lidarr-plugins` is gone from the host (the one-off play `playbooks/lidarr_plugins.yaml`) and its volume `lidarr-plugins-config` is still there.
-- [ ] Delete the volume when it is no longer wanted: `docker volume rm lidarr-plugins-config`.
+To do by hand:
+
+- [ ] Delete the volume of the removed second instance when it is no longer wanted: `docker volume rm lidarr-plugins-config`.
 
 Follow-ups:
 
-- [ ] Delete `ansible/playbooks/lidarr_plugins.yaml` and its import in `apps_host.yaml` once it has run on apps_vm.
-- [ ] Trim the migration section of Lidarr's README once the migration is settled.
-- [ ] The next step: slskd as a download source inside Lidarr, through a plugin (not chosen yet).
+- [ ] Remove "The way back" from Lidarr's README once it is no longer wanted (the snapshot `60c71e1d` is kept at least until 2027-01-02).
+- [ ] Tubifarry is loaded but System > Plugins lists no installed plugin, and it logs a Spotify token error at startup: find out why, or install it again from its GitHub URL, when the next step is taken up.
+- [ ] The next step: slskd as a download source inside Lidarr. Tubifarry's Slskd indexer is already there, switched off for searches; whether it is the plugin to use is not chosen yet.

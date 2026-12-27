@@ -45,8 +45,6 @@
   ansible.builtin.import_playbook: "./apps/beets/main.yaml"
 - name: Remove slsk-batchdl (one-off cleanup, delete once run)
   ansible.builtin.import_playbook: "./slsk_batchdl.yaml"
-- name: Remove lidarr-plugins (one-off cleanup, delete once run)
-  ansible.builtin.import_playbook: "./lidarr_plugins.yaml"
 - name: VPN watchdog (after the VPN apps)
   ansible.builtin.import_playbook: "./apps/vpn-watchdog/main.yaml"
 
