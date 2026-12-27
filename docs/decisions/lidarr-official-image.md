@@ -4,6 +4,8 @@ Decided 2026-12-27.
 
 Lidarr runs `lscr.io/linuxserver/lidarr:3.1.6.5079-ls54`, the official stable release in the LinuxServer image, pinned by its version as every image of the repository is.
 
+Since the genre pass (2026-12-27), Lidarr's container runs an image derived from that one, `homelab-lidarr:3.1.6.5079-ls54` (the official image plus `py3-mutagen`, built on the host): `docs/decisions/lidarr-genres-from-artist-tags.md`. What is decided here holds for the image it is built from.
+
 Why the fork was there: in 2025 Lidarr's metadata server broke, and `blampe/lidarr:lidarr-plugins-2.13.1.4678` was taken as a quick fix: the LinuxServer image of Lidarr's old `plugins` branch plus an nginx proxy that sent the metadata queries to `api.musicinfo.pro`. It was never updated, and searching for and adding an artist stopped working there.
 
 Why it is no longer needed: 3.1.6.5079 is the first stable release with plugin support, and the LinuxServer image is the one the fork is built on (same `PUID`/`PGID`, same `/config` layout).

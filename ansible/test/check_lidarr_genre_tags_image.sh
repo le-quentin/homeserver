@@ -1,14 +1,18 @@
 #!/bin/sh
-# Checks the genre pass of Lidarr (playbooks/apps/lidarr/genre-tags.py) on real files, in the image its Dockerfile builds: the python and the mutagen of that image write the genres of throwaway files of every format handled, and nothing else of them (the other tags, the embedded cover, the version of an ID3 tag, the audio).
-# The files are made with the ffmpeg and the mutagen of the beets image (Lidarr's has no ffmpeg); Lidarr and Navidrome are the fakes of check_lidarr_genre_tags.py, run in the same container as the pass.
-# Needs docker and the internet (it pulls the two images when they are missing, and the build downloads py3-mutagen from Alpine's mirrors): this is why it is not in run_all.sh. Run it by hand after changing genre-tags.py's two functions that touch the files, the Dockerfile or the image's version. It builds the image under a throwaway tag and removes it at its end.
+# Checks the genre pass of Lidarr (playbooks/apps/lidarr/genre-tags.py) in the image its Dockerfile builds, in two parts.
+# First on real files: the python and the mutagen of that image write the genres of throwaway files of every format handled, and nothing else of them (the other tags, the embedded cover, the version of an ID3 tag, the audio). The files are made with the ffmpeg and the mutagen of the beets image (Lidarr's has no ffmpeg); Lidarr and Navidrome are the fakes of check_lidarr_genre_tags.py, run in the same container as the pass.
+# Then the container as the deployment starts it (genre-tags.service as a custom service of the image, a real Lidarr on an empty /config): the service is taken and runs the pass as abc, the pass accepts the real answers of Lidarr's API, a stop takes a few seconds and exits 0; and the same files on the official image, which has no python ("The way back" of the README): the service says so once and Lidarr runs.
+# Needs docker and the internet (it pulls the two images when they are missing, and the build downloads py3-mutagen from Alpine's mirrors): this is why it is not in run_all.sh. Run it by hand after changing genre-tags.py's two functions that touch the files, genre-tags.service, the Dockerfile or the image's version. It builds the image under a throwaway tag and removes it at its end, with the one container it starts.
 
 CHECK_IMAGE="homelab-lidarr-check"
 TOOLS_IMAGE="lscr.io/linuxserver/beets:2.15.0-ls366"
 TEST_DIR="$(cd "$(dirname "$0")" && pwd)"
 LIDARR_DIR="$TEST_DIR/../playbooks/apps/lidarr"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"; docker rmi "$CHECK_IMAGE" > /dev/null 2>&1' EXIT
+# The official image, as the Dockerfile names it; the one container of the second part, removed with the rest whatever happens
+OFFICIAL_IMAGE="$(sed -n 's/^FROM  *//p' "$LIDARR_DIR/Dockerfile")"
+CONTAINER="homelab-lidarr-check-$$"
+trap 'docker rm -f "$CONTAINER" > /dev/null 2>&1; rm -rf "$WORK"; docker rmi "$CHECK_IMAGE" > /dev/null 2>&1' EXIT
 ALBUM="music/Artist/Album"
 failures=0
 
@@ -380,11 +384,112 @@ genre_pass odd2 odd
 (cd "$WORK/$ODD" && md5sum ./*) > "$WORK/out/after.md5"
 cmp -s "$WORK/out/before.md5" "$WORK/out/after.md5" || fail "a second pass should change none of these files: $(diff "$WORK/out/before.md5" "$WORK/out/after.md5" | tr '\n' ';')"
 
+# The second part: the container itself, as the deployment starts it, with a real Lidarr on an empty /config.
+# Usage: start_lidarr <image> <name of the run>: the two files of the pass, its three variables, an empty folder as /config and one as /music, the current user as PUID/PGID so that the folders can be removed afterwards; waits until Lidarr answers. The first pass starts after 20 seconds, when Lidarr answers (it did after 3 seconds when this was written), then one every 2 seconds.
+# The service file is put in through a tar stream that says root owns it, as the deployment's copy does on the host: mounted from the checkout it is owned by the developer, and the image then warns ("not owned by root") though it takes it all the same.
+start_lidarr() {
+  mkdir -p "$WORK/$2/config" "$WORK/$2/music" "$WORK/$2/custom-services.d"
+  cp "$LIDARR_DIR/genre-tags.service" "$WORK/$2/custom-services.d/genre-tags"
+  chmod 755 "$WORK/$2/custom-services.d" "$WORK/$2/custom-services.d/genre-tags"
+  docker create --name "$CONTAINER" --stop-timeout 120 \
+    -e PUID="$(id -u)" -e PGID="$(id -g)" -e TZ=Europe/Paris \
+    -e NAVIDROME_URL=http://127.0.0.1:4533 -e NAVIDROME_USER=fake-user -e NAVIDROME_PASSWORD=fake-password \
+    -e STARTUP_WAIT=20 -e INTERVAL=2 \
+    -v "$WORK/$2/config:/config" -v "$WORK/$2/music:/music" \
+    -v "$LIDARR_DIR/genre-tags.py:/genre-tags/genre-tags.py:ro" "$1" > "$WORK/out/$2.create" 2>&1 \
+    && tar -C "$WORK/$2" --owner=0 --group=0 -cf - custom-services.d | docker cp - "$CONTAINER:/" >> "$WORK/out/$2.create" 2>&1 \
+    && docker start "$CONTAINER" >> "$WORK/out/$2.create" 2>&1 \
+    || { fail "the container of $1 should start ($2): $(tail -n 3 "$WORK/out/$2.create")"; return 1; }
+  tries=0
+  until in_lidarr 'curl -s -f -o /dev/null http://localhost:8686/ping'; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 60 ] || { fail "Lidarr should answer within a minute ($2)"; return 1; }
+    sleep 1
+  done
+}
+# Usage: in_lidarr <sh script>: runs it in the running container
+in_lidarr() { docker exec "$CONTAINER" sh -c "$1" 2>&1; }
+# Usage: container_log <name of the run>: the container's output so far, to $WORK/out/<name>.log
+container_log() { docker logs "$CONTAINER" > "$WORK/out/$1.log" 2>&1; }
+# Usage: pass_lines <name of the run>: the lines of the pass in that log (they start with a UTC timestamp; Lidarr's start with its level between brackets)
+pass_lines() { grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z ' "$WORK/out/$1.log"; }
+# Usage: wait_for_passes <state file>: returns once the state file has changed twice, so that one whole pass at least ran since the call (each pass that reaches Lidarr saves the state with the time it started)
+wait_for_passes() {
+  changes=0
+  tries=0
+  last="$(cat "$1" 2> /dev/null)"
+  while [ "$changes" -lt 2 ]; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 120 ] || return 1
+    sleep 0.5
+    state="$(cat "$1" 2> /dev/null)"
+    [ "$state" = "$last" ] || { changes=$((changes + 1)); last="$state"; }
+  done
+}
+# Usage: stop_lidarr <name of the run>: a stop within a few seconds (the grace time is 2 minutes, as in compose.yml.j2: a stop that used it up would mean the service was waited for until its kill) and a container that exits 0, not 137; then the container is removed
+stop_lidarr() {
+  before="$(date +%s)"
+  docker stop "$CONTAINER" > /dev/null 2>&1 || fail "the container should stop ($1)"
+  seconds=$(($(date +%s) - before))
+  code="$(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER" 2>&1)"
+  echo "   stopped in $seconds second(s), exit code $code"
+  [ "$seconds" -le 20 ] || fail "the stop should take a few seconds, took $seconds ($1)"
+  [ "$code" = 0 ] || fail "the container should exit 0 at a stop, got $code ($1)"
+  container_log "$1"
+  docker rm -f "$CONTAINER" > /dev/null 2>&1
+}
+
+echo "== the container, as the deployment starts it: the service, a real Lidarr, a stop"
+if start_lidarr "$CHECK_IMAGE" container; then
+  STATE="$WORK/container/config/genre-tags.json"
+  in_lidarr 's6-svstat /run/service/custom-svc-genre-tags' | grep -q '^up ' || fail "the image should supervise the service as custom-svc-genre-tags: $(in_lidarr 's6-svstat /run/service/custom-svc-genre-tags')"
+  in_lidarr 'ps -ef' | grep -q '^abc .*python3 /genre-tags/genre-tags.py loop$' || fail "the pass should run as abc: $(in_lidarr 'ps -ef' | grep genre-tags)"
+  # A tag through the real API, with the key Lidarr wrote in its config.xml as the pass reads it; a label comes back in lower case
+  answer="$(in_lidarr 'key="$(sed -n "s/.*<ApiKey>\(.*\)<\/ApiKey>.*/\1/p" /config/config.xml)"
+    curl -s -X POST -H "X-Api-Key: $key" -H "Content-Type: application/json" -d "{\"label\": \"genre-_OST\"}" http://localhost:8686/api/v1/tag' | tr -d ' \n')"
+  [ "$answer" = '{"label":"genre-_ost","id":1}' ] || fail "Lidarr should create the tag genre-_ost, answered: $answer"
+  wait_for_passes "$STATE" || fail "passes should run after the tag is created: $(cat "$STATE" 2>&1)"
+  # No artist carries the tag and the history is empty: a mark, and nothing else
+  grep -qE '^\{"version": 1, "history": \{"since": "20[0-9-]{8}T[0-9:]{8}Z", "last_id": 0\}, "artists": \{\}, "retry_albums": \[\], "writing": null\}$' "$STATE" \
+    || fail "the state should hold a mark, last_id 0 and no artist: $(cat "$STATE" 2>&1)"
+  container_log started
+  grep -q '\[custom-init\] genre-tags: copied' "$WORK/out/started.log" || fail "the image should say it copied the service genre-tags"
+  ! grep -q -e 'not owned by root' -e 'write permissions for others' "$WORK/out/started.log" || fail "the image should not warn about the service file, owned by root and mode 0755"
+  # The real answers of tag/detail and history/since are accepted: a pass with nothing to do logs nothing
+  [ -z "$(pass_lines started)" ] || fail "the passes should log nothing, got: $(pass_lines started | head -n 5 | tr '\n' ';')"
+  # That silence is not a log that goes nowhere: a state the pass cannot read is said in the container's output
+  echo 'not a state' > "$STATE"
+  tries=0
+  until container_log trouble && pass_lines trouble | grep -q 'cannot read /config/genre-tags.json as the state'; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 60 ] || { fail "the log of the pass should be in the container's output: $(pass_lines trouble | tr '\n' ';')"; break; }
+    sleep 0.5
+  done
+  stop_lidarr container
+fi
+docker rm -f "$CONTAINER" > /dev/null 2>&1
+
+echo "== the way back: the same files on the official image, which has no python"
+if start_lidarr "$OFFICIAL_IMAGE" wayback; then
+  # Long enough for the image to start the service again, were it to exit
+  sleep 5
+  in_lidarr 'curl -s -f -o /dev/null http://localhost:8686/ping' || fail "Lidarr should still answer on the official image"
+  in_lidarr 's6-svstat /run/service/custom-svc-genre-tags' | grep -q '^up ' || fail "the service should stay up on the official image: $(in_lidarr 's6-svstat /run/service/custom-svc-genre-tags')"
+  stop_lidarr wayback
+  [ "$(grep -c '^genre-tags: no python3 in this image' "$WORK/out/wayback.log")" -eq 1 ] || fail "the service should say once that the image has no python3: $(grep -c 'genre-tags: ' "$WORK/out/wayback.log") line(s)"
+  [ -z "$(pass_lines wayback)" ] || fail "no pass should run on the official image: $(pass_lines wayback | head -n 3 | tr '\n' ';')"
+  [ ! -e "$WORK/wayback/config/genre-tags.json" ] || fail "no state should be written on the official image"
+fi
+docker rm -f "$CONTAINER" > /dev/null 2>&1
+
 if [ "$failures" -gt 0 ]; then
   for run in pass1 pass2 odd1 odd2; do echo "-- the log of $run"; sed 's/^/    /' "$WORK/out/$run.log"; done
+  for run in started container wayback; do
+    [ ! -e "$WORK/out/$run.log" ] || { echo "-- the container's output, $run, without Lidarr's own lines"; grep -v '^\[' "$WORK/out/$run.log" | grep -e genre-tags -e custom -e '^[0-9]' | sed 's/^/    /'; }
+  done
   echo "-- the files after the first pass"; grep -e GENRE -e VERSION -e TAGS -e TYPE "$WORK/out/after.tags" | sed 's/^/    /'
   grep -e GENRE "$WORK/out/odd.tags" | sed 's/^/    /'
   echo "$failures failure(s)"
   exit 1
 fi
-echo "OK: the genre pass writes the genres of real files, and nothing else of them"
+echo "OK: the genre pass writes the genres of real files, and nothing else of them; the container runs it, and stops cleanly"

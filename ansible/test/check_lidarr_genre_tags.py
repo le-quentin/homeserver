@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Checks the genre pass of Lidarr (playbooks/apps/lidarr/genre-tags.py): the rule from a tag to a genre, which files a pass handles, what it keeps in its state, what it logs and when it asks Navidrome for a scan.
+# Checks the genre pass of Lidarr (playbooks/apps/lidarr/genre-tags.py): the rule from a tag to a genre, which files a pass handles, what it keeps in its state, what it logs and when it asks Navidrome for a scan; and that the image the container runs is the one the playbook builds.
 # Runs on the controller only, with the standard library: Lidarr and Navidrome are fakes served on 127.0.0.1, and the files are faked too (the two functions that read and write the genres of a path are replaced, since mutagen is not on the controller): each is an empty real file, for its modification time. Real files are checked in the image, by check_lidarr_genre_tags_image.sh.
 # That check reuses the fakes of this file, in its container:
 #   check_lidarr_genre_tags.py serve <data.json> <Lidarr's port> <Navidrome's port> <file that gets one line a scan asked>
@@ -12,6 +12,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import socket
@@ -895,6 +896,19 @@ try:
     expect_equal((status, output), (0, ""), "with no argument, stopped during its first wait: the status and the output")
     expect(time.time() - started < 10, "a stop during the wait before the first pass (60 seconds) should exit at once")
     expect_equal(fakes.calls, [], "the requests to Lidarr before the first pass")
+
+    case = Case("the image: compose.yml.j2 names the version of the Dockerfile's FROM line")
+    # The playbook builds homelab-lidarr:<the version of the FROM line>, and the container runs what the image line names
+    lidarr = SCRIPT.parent
+    built = re.findall(r"^FROM +[^\s:]+:(\S+)", (lidarr / "Dockerfile").read_text(), re.MULTILINE)
+    images = re.findall(r"^ +image: *(\S+)", (lidarr / "compose.yml.j2").read_text(), re.MULTILINE)
+    expect_equal(len(built), 1, "the FROM lines of the Dockerfile that name a version")
+    expect_equal(len(images), 1, "the image lines of compose.yml.j2")
+    # Another image on that line is "The way back" of the README: the previous image, which is not built here
+    # The quotes YAML allows around the value are not part of the image's name
+    image = images[0].strip("\"'") if images else ""
+    if built and image.startswith("homelab-lidarr"):
+        expect_equal(image, f"homelab-lidarr:{built[0]}", "the image line of compose.yml.j2")
 finally:
     shutil.rmtree(WORK, ignore_errors=True)
 
