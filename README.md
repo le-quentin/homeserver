@@ -112,6 +112,7 @@ If there are errors, debug will be easier with the -v(erbose) option.
 - [ ] Host a docker registry somewhere? Would save some more time on deploys from scratch
 - [ ] Logstash for log aggregation and Kibana for reading logs in web UI
 - [ ] Delete `ansible/playbooks/slsk_batchdl.yaml` (and its import in `apps_host.yaml`) once it has removed slsk-batchdl from apps_vm
+- [ ] Delete `ansible/playbooks/lidarr_plugins.yaml` (and its import in `apps_host.yaml`) once it has removed lidarr-plugins from apps_vm
 - [ ] slskd reads `vpn_countries` from the `torrent` group: give each VPN app its own variable (hidden cross-group coupling, like the shared VPN key had)
 - [ ] qbittorrent's compose mounts an unused `{{ homelab_app_target_root_dir }}/wg0.conf`
 - [ ] `apps_root` means the local playbooks path in `group_vars/all` and `/srv/apps` on apps_vm (`host_vars`): rename the remote one (e.g. `apps_target_root`) and update its uses (z2m, home-assistant, qbittorrent)

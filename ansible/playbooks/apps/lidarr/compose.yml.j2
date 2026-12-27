@@ -1,9 +1,7 @@
 ---
 services:
   lidarr:
-    # image: lscr.io/linuxserver/lidarr:2.12.4
-    # image: blampe/lidarr:2.13.0-develop #quickfix image until the main image is fixed (metadata broken after MusicBrainz breaking change)
-    image: blampe/lidarr:lidarr-plugins-2.13.1.4678 #quickfix image, but from the plugins branch
+    image: lscr.io/linuxserver/lidarr:3.1.6.5079-ls54
     container_name: lidarr
     networks:
       - servarr

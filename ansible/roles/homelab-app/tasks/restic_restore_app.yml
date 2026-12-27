@@ -1,3 +1,9 @@
+- name: "Refuse a snapshot given without its volume"
+  when:
+    - restore_snapshot is defined and (restore_snapshot | string) != ''
+    - restore_volume is not defined or restore_volume == ''
+  ansible.builtin.fail:
+    msg: "restore_snapshot is given without restore_volume: a snapshot belongs to the repository of one volume, name it with -e restore_volume=<volume>. Nothing was stopped nor restored."
 - name: "Set fact for single volume to restore"
   when: restore_volume is defined and restore_volume != ''
   set_fact:
@@ -28,8 +34,24 @@
         state: absent
     - name: "Restore each volume"
       changed_when: true
-      ansible.builtin.command: "{{ homelab_app_target_root_dir }}/restore-{{ item }}.sh"
+      failed_when: false
+      ansible.builtin.command:
+        # argv: the snapshot is one argument of the script, never read by a shell; none restores the latest
+        argv: >-
+          {{ [homelab_app_target_root_dir ~ '/restore-' ~ item ~ '.sh']
+             + ([restore_snapshot | string] if (restore_snapshot | default('') | string) != '' else []) }}
       loop: "{{ restore_volumes }}"
+      register: restore_runs
+    - name: "Show the output of each restore"
+      ansible.builtin.debug:
+        msg: "{{ (item.stdout_lines | default([])) + (item.stderr_lines | default([])) + ([item.msg] if (item.msg | default('')) else []) }}"
+      loop: "{{ restore_runs.results }}"
+      loop_control:
+        label: "{{ homelab_app_name }}/{{ item.item }}"
+    - name: "Fail when a restore failed"
+      when: restore_runs.results | map(attribute='rc', default=1) | select('ne', 0) | list | length > 0
+      ansible.builtin.fail:
+        msg: "A restore of {{ homelab_app_name }} failed: see its output above."
   always:
     - name: "Ensure app is started"
       community.docker.docker_compose_v2:
