@@ -1,6 +1,6 @@
 #!/bin/zsh
 # The restore script restores the snapshot it is given, the latest one when it is given none, and
-# leaves the volume as it is when the snapshot does not exist (roles/homelab-app). Runs Lidarr's backup
+# leaves the volume as it is when the snapshot does not exist or is no identifier (roles/homelab-app). Runs Lidarr's backup
 # and restore scripts rendered from the real playbook, with the restic version of the role, on a fake
 # volume and a local repository holding two snapshots a day apart.
 # Runs on the controller only (needs docker): nothing connects to the hosts nor to the real backups,
@@ -178,6 +178,22 @@ else
   echo "OK: the restore script fails"
 fi
 check_volume untouched "a restore that fails on its snapshot"
+
+# Read by restic as an option, or as a folder of a snapshot, both end in a success that restores no
+# /data: the script must refuse them before it replaces the volume
+for invalid in --help latest:/data; do
+  echo "== '$invalid' instead of a snapshot identifier"
+  # A case that empties the volume must not decide the next one
+  rm -rf "$VOLUME" "$VOLUME-restore"
+  cp -a "$RESTORE_TEST_DIR/expected/untouched" "$VOLUME"
+  if restore "$invalid"; then
+    cat "$RESTORE_TEST_DIR/restore.log"
+    fail "the restore script succeeded on '$invalid'"
+  else
+    echo "OK: the restore script fails"
+  fi
+  check_volume untouched "a restore refused on '$invalid'"
+done
 
 if [ "$failures" -gt 0 ]; then
   echo "FAIL: $failures restore check(s) failed"

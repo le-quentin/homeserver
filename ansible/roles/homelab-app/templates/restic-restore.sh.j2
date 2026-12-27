@@ -9,6 +9,8 @@ RESTORE_VOLUME="{{ homelab_app_name }}-{{ item.volume }}"
 TMP_RESTORE_VOLUME="${RESTORE_VOLUME}-restore"
 # Optional first argument: the snapshot to restore, the latest one when absent or empty
 SNAPSHOT="${1:-latest}"
+# Anything else may be read by restic as an option or as `<id>:<subfolder>`, and succeed without restoring /data
+[[ "$SNAPSHOT" == latest || "$SNAPSHOT" =~ ^[0-9a-f]{8,64}$ ]] || { echo "[restic] invalid snapshot identifier '$SNAPSHOT'"; exit 1; }
 
 echo "[restic] Starting restore of volume '$RESTORE_VOLUME' for app '{{ homelab_app_name }}' from snapshot '$SNAPSHOT'"
 
