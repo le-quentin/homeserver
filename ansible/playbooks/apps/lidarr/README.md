@@ -100,13 +100,13 @@ If the migration failed or Lidarr is unusable, within 6 days of the fresh backup
 
         ANSIBLE_STDOUT_CALLBACK=default ansible-playbook -i inventories/prod playbooks/restore-app.yaml -e app=lidarr -e restore_volume=config -e restore_snapshot=<id>
 
-   Lidarr is stopped, the volume is replaced by the snapshot's content, and Lidarr is started again.
+   Lidarr is stopped, the volume is replaced by the snapshot's content, and Lidarr is started again. To see: the line `Restore complete for 'config' from snapshot '<id>'`, with your identifier. A closing line without `from snapshot` means the script written before this change ran, and restored the latest snapshot whatever the identifier: deploy Lidarr's playbook (step 1), then restore again.
 
 Why this order: the restore ends by starting Lidarr from the compose file on the host. With the new image still there, the restored database would be migrated again at once. And the restore script able to take a snapshot reaches the host with a deployment of Lidarr's playbook from this change, which both step 4 and the first step here do: the script written before ignores the identifier and restores the latest snapshot, which may be the migrated database.
 
 To check then: System > Status shows the version noted in step 1, and the artists are there. The artist and album images are downloaded again by Lidarr: `MediaCover` is not in the snapshot.
 
-If the identifier is no longer found (the snapshot left the retention), the restore fails before it touches the volume. The second net is then Lidarr's zip of step 2, under the old image: System > Backup, restore from the uploaded file.
+If the identifier is no longer found (the snapshot left the retention), the restore fails before it touches the volume. The second net is then Lidarr's zip of step 2, under the old image: System > Backup, restore from the uploaded file. That needs the old image to start, and nothing here was rehearsed or read on whether it starts on the migrated database. If it does not, there is no UI to upload the zip into: the way left is to give the old image an empty `lidarr-config` volume so that it starts as a new instance, then restore the zip there. That is a volume removed by hand on the host, which no playbook of this repository does: it is yours to decide then, the migrated volume copied aside first.
 
 The image line of `compose.yml.j2` then stays on the previous image until the migration is tried again: any deployment from a checkout that names the new image migrates the database.
 
@@ -114,6 +114,6 @@ The image line of `compose.yml.j2` then stays on the previous image until the mi
 
 On 2026-12-27, on the machine the playbooks are run from, in throwaway containers: `blampe/lidarr:lidarr-plugins-2.13.1.4678` was started on an empty `/config`, and a Torznab indexer, a qBittorrent and a SABnzbd download client were created through its API; then `lscr.io/linuxserver/lidarr:3.1.6.5079-ls54` was started on the same folder.
 
-The result: Lidarr answered as 3.1.6.5079. Its logs showed one database migration (from 80 to 81, `update_images_remote_url`), no `Error parsing column` and no error. The indexer, the two download clients and the default delay profile were returned by the API with their protocol (`TorrentDownloadProtocol`, `UsenetDownloadProtocol`), and the history and the blocklist were answered. Lidarr set its update branch from `plugins` to `master` by itself.
+The result: Lidarr answered as 3.1.6.5079. Its logs showed one database migration (from 80 to 81, `update_images_remote_url`), no `Error parsing column` and no error. The indexer, the two download clients and the default delay profile were returned by the API, and the history and the blocklist were answered. Lidarr set its update branch from `plugins` to `master` by itself.
 
-What it does not prove: that the real database migrates. The rehearsal's database had no artist, no history and no plugin, and its two tables that store a protocol in a column of their own (`Blocklist`, `DownloadHistory`) were empty. The checks of step 5 and the way back carry the rest.
+What it does not prove: that the real database migrates. The rehearsal's database had no artist, no history and no plugin, and its two tables that store a protocol in a column of their own (`Blocklist`, `DownloadHistory`) were empty. An indexer or a download client stores no protocol (it comes from its implementation): the only stored protocol the migration read was the default delay profile's. So the rows of the known failure, those of a real blocklist and download history, were not exercised. The checks of step 5 and the way back carry the rest.
