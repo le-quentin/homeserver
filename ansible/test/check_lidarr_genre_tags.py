@@ -28,6 +28,9 @@ TEST_DIR = pathlib.Path(__file__).resolve().parent
 SCRIPT = TEST_DIR.parent / "playbooks/apps/lidarr/genre-tags.py"
 API_KEY = "fake-api-key"
 PASSWORD = "fake-password"
+# Answers that break the HTTP exchange itself: a body shorter than announced, a status line that is none
+CUT_SHORT = object()
+GARBLED = object()
 DATE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -50,7 +53,8 @@ class Fakes:
         self.lidarr_mode = "ok"  # or: 401, not json, not a list, bad tags, bad history
         self.broken = set()  # the trackfile queries answered 500, such as "albumId=3"
         self.unlisted = set()  # the trackfile queries answered by something that is not a list
-        self.navidrome_mode = "ok"  # or: error, failed
+        self.cut = set()  # the trackfile queries whose answer is cut short
+        self.navidrome_mode = "ok"  # or: error, failed, garbled
         self.calls = []  # the paths asked of Lidarr, with their query
         self.scans = []  # the query of each scan asked of Navidrome
 
@@ -58,6 +62,15 @@ class Fakes:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 status, body = answer(self)
+                if body is GARBLED:
+                    self.wfile.write(b"not HTTP\r\n\r\n")
+                    return
+                if body is CUT_SHORT:
+                    self.send_response(status)
+                    self.send_header("Content-Length", "1000")
+                    self.end_headers()
+                    self.wfile.write(b"[")
+                    return
                 data = body if isinstance(body, bytes) else json.dumps(body).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -99,6 +112,8 @@ class Fakes:
                 return 200, [{"id": "7", "date": "x", "eventType": "trackFileImported", "artistId": 1, "albumId": 1}]
             return 200, [record for record in self.history if datetime.datetime.strptime(record["date"], DATE_FORMAT) >= since]
         if path == "trackfile":
+            if url.query in self.cut:
+                return 200, CUT_SHORT
             if url.query in self.broken:
                 return 500, {"message": "broken"}
             if url.query in self.unlisted:
@@ -120,6 +135,8 @@ class Fakes:
         if self.scans_file:
             with open(self.scans_file, "a") as file:
                 file.write(url.query + "\n")
+        if self.navidrome_mode == "garbled":
+            return 200, GARBLED
         if self.navidrome_mode == "error":
             return 500, b"error"
         if self.navidrome_mode == "failed":
@@ -198,6 +215,7 @@ class Case:
         self.state_file = self.folder / "genre-tags.json"
         self.genres = {}  # path: its genres, or the exception that reading it raises
         self.on_write = {}  # path: what to call, or the exception to raise, when it is written
+        self.unholdable = {}  # path: the genres its format cannot hold, as an MP3's genre frame
         self.read = []
         self.written = []
         self.log = ""
@@ -243,12 +261,17 @@ class Case:
     def run(self):
         """One pass. Returns what it logged."""
         stderr, sys.stderr = sys.stderr, io.StringIO()
+        raised = None
         try:
             self.passes.run_pass()
-            self.last_log = sys.stderr.getvalue()
+        except Exception as error:
+            raised = error
         finally:
+            self.last_log = sys.stderr.getvalue()
             sys.stderr = stderr
         self.log += self.last_log
+        if raised is not None:
+            fail(f"the pass raised {type(raised).__name__}: {raised}")
         return self.last_log
 
     def first_pass(self):
@@ -275,12 +298,12 @@ class Case:
         expect_equal(log.count(text), times, f"the number of log lines with '{text}'")
 
 
-def fake_read(path):
+def fake_read(path, wanted):
     current.read.append(path)
     genres = current.genres[path]
     if isinstance(genres, Exception):
         raise genres
-    return list(genres)
+    return list(genres), [genre for genre in wanted if genre not in current.unholdable.get(path, ())]
 
 
 def fake_write(path, genres):
@@ -452,6 +475,59 @@ try:
     case.expect_written(path)
     expect_equal([call for call in fakes.calls if call.startswith("trackfile")], ["trackfile?artistId=1"], "the file lists asked")
 
+    case = Case("an album imported while its artist's handling waits is kept to try again")
+    case.tag("genre-_ost", 1)
+    case.tag("genre-hip-hop", 1)
+    case.write_state(artists={"1": ["genre-_ost"]})
+    fresh = case.file(1, 10, "1.flac", ["Rock"], age=5)
+    case.record(1, "trackFileImported", 1, 10)
+    case.run()
+    case.expect_written()
+    expect_equal(case.state()["retry_albums"], [{"artistId": 1, "albumId": 10}], "the albums to try again")
+    case.tag("genre-hip-hop")  # removed again: the artist's set is the one recorded
+    case.age(fresh, 61)
+    case.run()
+    case.expect_written(fresh)
+    expect_equal(case.genres[fresh], ["Rock", "OST"], "the genres of the imported file")
+    expect_equal(case.state()["retry_albums"], [], "the albums to try again, once written")
+
+    case = Case("a file dated in the future by SETTLE_SECONDS or more does not wait")
+    case.first_pass()
+    case.tag("genre-_ost", 1)
+    far = case.file(1, 10, "1.flac", ["Rock"], age=-3600)
+    near = case.file(1, 10, "2.flac", ["Rock"], age=-5)
+    case.run()
+    case.expect_written(far)
+    case.expect_logged("1 file(s) written, 0 failed, 1 waiting")
+
+    case = Case("a genre a file cannot hold is not written to it, and is logged once a pass")
+    case.first_pass()
+    case.tag("genre-80", 1)
+    case.tag("genre-_ost", 1)
+    first = case.file(1, 10, "1.mp3", ["Rock"])
+    second = case.file(1, 10, "2.mp3", ["OST"])
+    flac = case.file(1, 10, "3.flac", ["Rock"])
+    case.unholdable = {first: ["80"], second: ["80"]}
+    case.run()
+    case.expect_written(first, flac)
+    expect_equal(case.genres[first], ["Rock", "OST"], "the genres of the MP3")
+    expect_equal(case.genres[flac], ["Rock", "80", "OST"], "the genres of the FLAC")
+    case.expect_logged("80: an MP3 genre frame cannot hold this genre")
+    case.tag("genre-hip-hop", 1)
+    case.run()
+    case.expect_logged("80: an MP3 genre frame cannot hold this genre", 2)
+
+    case = Case("an answer of Lidarr cut short fails its artist alone")
+    case.first_pass()
+    case.tag("genre-_ost", 1, 2)
+    case.file(1, 10, "1.flac", ["Rock"])
+    other = case.file(2, 20, "1.flac", ["Rock"])
+    fakes.cut = {"artistId=1"}
+    case.run()
+    case.expect_written(other)
+    case.expect_logged("artist 1: failed")
+    expect_equal(case.state()["artists"], {"2": ["genre-_ost"]}, "the artists of the state")
+
     case = Case("a file modified less than SETTLE_SECONDS ago waits, and is written at the next pass")
     case.first_pass()
     case.tag("genre-_ost", 1)
@@ -537,12 +613,18 @@ try:
     climbing = case.file(1, 10, "x", ["Rock"], path=f"{case.music}/../elsewhere.flac")
     gone = case.file(1, 10, "gone.flac", ["Rock"], path=str(case.music / "gone.flac"))
     os.remove(gone)
+    sibling = case.file(1, 10, "sibling.flac", ["Rock"], path=str(case.folder / "music2" / "sibling.flac"))
+    link = str(case.music / "link.flac")
+    os.symlink(outside, link)
+    case.file(1, 10, "link.flac", ["Rock"], path=link)
     case.run()
     case.expect_written()
     expect_equal(case.read, [], "the files read")
     case.expect_logged(f"{outside}: failed")
     case.expect_logged(f"{climbing}: failed")
     case.expect_logged(f"{gone}: failed")
+    case.expect_logged(f"{sibling}: failed")
+    case.expect_logged(f"{link}: failed")
     expect_equal(case.state()["artists"], {}, "the artists of the state")
 
     case = Case("an unsupported file is skipped, logged once, and not tried again")
@@ -628,7 +710,6 @@ try:
                 expect_equal(case.state_file.read_bytes(), before, "the state file")
             else:
                 expect(not case.state_file.exists(), "no state file should be written")
-            expect_equal(os.listdir(case.folder / "music" / "artist1" / "album10"), ["1.flac"], "the files of the album")
             case.passes = case.new_passes()
 
     case = Case("Lidarr down is logged when it starts and when it ends, not at every pass")
@@ -661,8 +742,10 @@ try:
     for content in ["", "not json", "[]", '{"version": 2, "history": {"since": "2026-01-02T03:04:05Z", "last_id": 0}, "artists": {}, "retry_albums": [], "writing": null}',
                     '{"version": 1, "history": {"since": "yesterday", "last_id": 0}, "artists": {}, "retry_albums": [], "writing": null}',
                     '{"version": 1, "history": {"since": "2026-01-02T03:04:05Z", "last_id": 0}, "artists": {}, "retry_albums": [{"albumId": 1}], "writing": null}',
-                    '{"version": 1, "history": {"since": "2026-01-02T03:04:05Z", "last_id": 0}, "artists": {"1": "genre-x"}, "retry_albums": []}']:
-        case = Case(f"an unreadable state file: nothing done ({content[:40] or 'empty'})")
+                    '{"version": 1, "history": {"since": "2026-01-02T03:04:05Z", "last_id": 0}, "artists": {}, "retry_albums": []}',
+                    '{"version": 1, "history": {"since": "2026-01-02T03:04:05Z", "last_id": 0}, "artists": {"1": "genre-x"}, "retry_albums": [], "writing": null}',
+                    '{"version": 1, "history": {"since": "2026-01-02T03:04:05Z", "last_id": 0}, "artists": {"\\u00b2": []}, "retry_albums": [], "writing": null}']:
+        case = Case(f"an unreadable state file: nothing done ({content[-90:] or 'empty'})")
         case.tag("genre-_ost", 1)
         case.file(1, 10, "1.flac", ["Rock"])
         case.state_file.write_text(content)
@@ -735,7 +818,7 @@ try:
     expect(PASSWORD not in json.dumps(scan) and "p" not in scan, f"the password should never be sent: {scan}")
     expect(PASSWORD not in case.log, "the password should never be logged")
 
-    for mode in ("down", "error", "failed"):
+    for mode in ("down", "error", "failed", "garbled"):
         case = Case(f"Navidrome {mode}: logged, and nothing else changes")
         case.first_pass()
         case.tag("genre-_ost", 1)

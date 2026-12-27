@@ -4,22 +4,24 @@
 # Why: Lidarr's tags are internal labels, never written to files, and Navidrome reads genres from the files only. A genre declared on an artist in Lidarr (a tag) had to be written again by hand in Picard. Every 5 minutes, a pass asks Lidarr which artists carry "genre-..." tags and what was imported or retagged since the previous pass, and writes the genre field of the files concerned, nothing else of them:
 # - the rule, from a tag's label to a genre, is mechanical: no genre is known here. The prefix "genre-" is removed, the rest is cut at each "-", an empty word is dropped, a word that starts with "_" loses it and is written in capitals, any other word gets a capital first letter: "genre-_uk-garage" gives "UK Garage". Lidarr stores a label in lower case, hence the "_". The genres of an artist follow the alphabetical order of its labels.
 # - a genre is added, never removed: it goes at the end of the genres the file has, except when the file already has it whatever the case: the first such value takes the tag's spelling, at its place, and the others go. A file that is already right is not written.
+# - an ID3 genre frame reads some strings as a reference to a genre of ID3v1 ("80" is "Folk", "CR" is "Cover", "RX" is "Remix"): a genre of an artist that such a frame does not read back as itself, asked of mutagen, is not written to MP3 files, which is logged once a pass; the artist's other genres are, and the other formats get it. An empty value of the frame is kept, except in a frame that also holds such a reference.
 # - Lidarr is asked first (GET tag/detail, GET history/since, with the API key of /config/config.xml). When it cannot be reached or answers anything unexpected, the pass does nothing at all and the state is not touched.
 # - an artist whose set of "genre-..." labels is not the one last applied to it has all its files handled (GET trackfile?artistId=); the set is recorded only once every file is done. A set that is now empty is recorded and nothing is read: no genre is removed.
 # - a history record of an import or a retag (trackFileImported, trackFileRetagged) of an artist that has genres leads to its album, whose files are all handled (GET trackfile?albumId=). History is asked from the mark of the last complete pass moved back by 10 minutes, and a record is new when its id is above the last one handled: Lidarr dates a record before it inserts it.
-# - a file modified less than 60 seconds ago waits for the next pass: Lidarr may still be writing it, and two writers on one file is what damages it.
+# - a file modified less than 60 seconds ago waits for the next pass: Lidarr may still be writing it, and two writers on one file is what damages it. A date 60 seconds or more in the future is no sign of that, and does not wait.
 # - a file mutagen does not open, or of a type not handled (handled: FLAC, MP3, M4A, Ogg Vorbis, Opus), is logged once as skipped. So is an MP3 whose tag is neither ID3v2.3 nor ID3v2.4: mutagen saves only these two, and writing it would rewrite the whole tag in another version.
-# - an ID3 tag keeps its version, and several genres are separate values of the genre frame in both versions (in v2.3, separated by a null and not joined by "/", which would be read back as one genre). An MP3 is read without mutagen's translation to v2.4, so that a v2.3 tag is saved with the frames it had (TYER stays TYER). An MP3 with no ID3 tag gets a v2.4 tag that holds the genre only. A genre string is never split here: the genres are the list mutagen gives.
+# - an ID3 tag keeps its version, and several genres are separate values of the genre frame in both versions (in v2.3, separated by a null and not joined by "/", which would be read back as one genre). An MP3 is read without mutagen's translation to v2.4, so that a v2.3 tag is saved with the frames it had (TYER stays TYER). An MP3 with no ID3 tag gets a v2.4 tag that holds the genre only. An ID3v1 tag beside the ID3v2 one is neither read nor updated: its 128 bytes are put back after the save, so that it stays byte for byte what it was. An MP3 whose only tag is ID3v1 is skipped. So is one with "TAG" in its last 131 bytes anywhere but at the start of an ID3v1 tag or in "APETAGEX": mutagen would take these bytes for an ID3v1 tag and overwrite them. A genre string is never split here: the genres are the list mutagen gives.
 # - a file that fails is logged, does not stop the others, and keeps its artist out of the state or its album in the list to try again. The file being written is recorded in the state before the write and cleared after it: a pass that finds one says that this file may be damaged (mutagen writes in place) and tries its album again.
 # - a stop (TERM, INT) is noticed between two files: the pass ends there, the mark in the history does not move, and what was finished is kept.
 # - when at least one file was written, Navidrome is asked for a scan (startScan of the Subsonic API, with a salted token, never the password). A failed request changes nothing else.
 # The library is never walked. The log goes to stderr: one line for a pass that wrote, failed, skipped or left files waiting, one line a failed file when it is not the failure the previous pass logged for it, nothing for a pass with nothing to do.
 #
 # Usage: genre-tags.py [loop|once]. Config through the environment, see Settings below.
-# Python 3.11 and later, the standard library only; mutagen is imported by read_genres and write_genres alone, so that the rest loads without it.
+# Python 3.11 and later, the standard library only; mutagen is imported by read_genres, write_genres and what they call alone, so that the rest loads without it.
 
 import datetime
 import hashlib
+import http.client
 import json
 import os
 import signal
@@ -99,6 +101,9 @@ def _open(path):
 
     try:
         audio = mutagen.File(path)
+        if isinstance(audio, MP3):
+            # Read again without the translation to v2.4 (a v2.3 tag is then saved with the frames it had) and without the ID3v1 tag, whose fields mutagen would copy into the ID3v2 one
+            audio = MP3(path, translate=False, load_v1=False)
     except mutagen.MutagenError as error:
         # mutagen wraps what the system refuses (a file that is gone, no permission): that is a failure, tried again
         if error.args and isinstance(error.args[0], OSError):
@@ -107,8 +112,10 @@ def _open(path):
     if audio is None:
         raise Skipped("mutagen does not open it")
     if isinstance(audio, MP3):
-        # Read again without the translation to v2.4: a v2.3 tag is then saved with the frames it had
-        audio = MP3(path, translate=False)
+        if _false_id3v1(path):
+            raise Skipped("bytes at its end would be taken for an ID3v1 tag and overwritten")
+        if audio.tags is None and _id3v1(path) is not None:
+            raise Skipped("its only tag is ID3v1: writing it would add an ID3v2 tag")
         if audio.tags is not None and tuple(audio.tags.version[:2]) not in ((2, 3), (2, 4)):
             version = ".".join(str(number) for number in audio.tags.version[:2])
             raise Skipped(f"its tag is ID3v{version}, neither v2.3 nor v2.4: writing it would rewrite the whole tag")
@@ -120,15 +127,58 @@ def _open(path):
     raise Skipped(f"its type has no genre field handled ({type(audio).__name__})")
 
 
-def read_genres(path):
-    """The genres of a file, as the list mutagen gives. Raises Skipped for a file to leave alone."""
+def _id3v1(path):
+    """The ID3v1 tag at the end of a file, its 128 bytes, None when there is none."""
+    with open(path, "rb") as file:
+        if file.seek(0, os.SEEK_END) < 128:
+            return None
+        file.seek(-128, os.SEEK_END)
+        end = file.read(128)
+    return end if end.startswith(b"TAG") else None
+
+
+def _false_id3v1(path):
+    """Whether a save by mutagen could take bytes at the end of a file for an ID3v1 tag that is not there."""
+    # mutagen's save (v1=1) takes the first "TAG" of the last 131 bytes, wherever it is, except the one of "APETAGEX", accepts a tag that is too short and writes 128 bytes there: the end of the file would be overwritten and lengthened
+    with open(path, "rb") as file:
+        file.seek(max(file.seek(0, os.SEEK_END) - 131, 0))
+        end = file.read()
+    at = end.find(b"TAG")
+    if at == -1 or at == len(end) - 128:
+        return False
+    return not (b"APETAGEX" in end and end.index(b"APETAGEX") + b"APETAGEX".index(b"TAG") == at)
+
+
+def _put_back_id3v1(path, tag):
+    """Writes these 128 bytes over the ID3v1 tag a save left at the end of the file."""
+    with open(path, "r+b") as file:
+        file.seek(-128, os.SEEK_END)
+        if file.read(3) != b"TAG":
+            raise ValueError("no ID3v1 tag at its end after the save: the one it had is not put back")
+        file.seek(-128, os.SEEK_END)
+        file.write(tag)
+
+
+def read_genres(path, wanted):
+    """The genres of a file, as the list mutagen gives, and those of wanted that its format can hold. Raises Skipped for a file to leave alone."""
     audio, kind = _open(path)
+    held = list(wanted)
+    if kind == "id3":
+        from mutagen.id3 import TCON
+
+        held = [genre for genre in wanted if TCON(encoding=3, text=[genre]).genres == [genre]]
     if audio.tags is None:
-        return []
+        return [], held
     if kind == "id3":
         frame = audio.tags.get("TCON")
-        return list(frame.genres) if frame is not None else []
-    return list(audio.tags.get("genre" if kind == "vorbis" else "\xa9gen", []))
+        if frame is None:
+            return [], held
+        genres = frame.genres
+        # genres drops the empty values: when it does nothing else to the frame's, they are taken as they are, so that an empty one stays
+        if genres == [value for value in frame.text if value]:
+            genres = frame.text
+        return list(genres), held
+    return list(audio.tags.get("genre" if kind == "vorbis" else "\xa9gen", [])), held
 
 
 def write_genres(path, genres):
@@ -159,8 +209,11 @@ def write_genres(path, genres):
                     "".join(genres).encode("latin-1")
                 except UnicodeEncodeError:
                     frame.encoding = Encoding.UTF8
-        # v1=1: an ID3v1 tag that exists is updated, none is created or removed. v23_sep=None: the values of a v2.3 tag are separated by a null, not joined by "/"
+        # v1=1: no ID3v1 tag is created or removed; mutagen rewrites the one that exists from the ID3v2 frames, hence its bytes put back. v23_sep=None: the values of a v2.3 tag are separated by a null, not joined by "/"
+        v1 = _id3v1(path)
         audio.save(v1=1, v2_version=version[1], v23_sep=None)
+        if v1 is not None:
+            _put_back_id3v1(path, v1)
 
 
 # Lidarr
@@ -203,7 +256,7 @@ class Lidarr:
             if error.code == 404:
                 raise NotFound(f"{path}: HTTP 404")
             raise LidarrError(f"{path}: HTTP {error.code}")
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             raise LidarrError(f"{path} at {self.base}: {error}")
         try:
             return json.loads(body)
@@ -276,7 +329,7 @@ def load_state(path):
             and _is(history["last_id"], int)
             and isinstance(state["artists"], dict)
             and all(
-                artist.isdigit() and isinstance(labels, list) and all(isinstance(label, str) for label in labels)
+                artist.isascii() and artist.isdigit() and isinstance(labels, list) and all(isinstance(label, str) for label in labels)
                 for artist, labels in state["artists"].items()
             )
             and isinstance(state["retry_albums"], list)
@@ -342,9 +395,11 @@ class GenreTags:
         self.trouble = None  # what kept the previous pass from doing anything
         self.failures = {}  # what failed in the previous pass, and how
         self.skipped = set()  # the files already logged as skipped
+        self.unheld = set()  # the genres logged in this pass as ones an MP3 cannot hold
 
     def run_pass(self):
         settings = self.settings
+        self.unheld = set()
         started = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
         try:
             state = load_state(settings.state_file)
@@ -389,7 +444,7 @@ class GenreTags:
 
         try:
             # Artist-wide: the artists whose set of labels is not the one last applied
-            handled = set()
+            completed = {}  # artist handled in this pass: True when all its files are done
             for artist in sorted(set(labels) | {int(identifier) for identifier in state["artists"]}):
                 if self.stop.is_set():
                     break
@@ -397,9 +452,9 @@ class GenreTags:
                 if current == sorted(state["artists"].get(str(artist), [])):
                     continue
                 if genres.get(artist):
-                    handled.add(artist)
                     counts["artists"] += 1
-                    if not self.handle(state, lidarr, "artistId", artist, artist, genres[artist], counts, failures):
+                    completed[artist] = self.handle(state, lidarr, "artistId", artist, artist, genres[artist], counts, failures)
+                    if not completed[artist]:
                         continue
                 if current:
                     state["artists"][str(artist)] = current
@@ -411,7 +466,11 @@ class GenreTags:
                 if self.stop.is_set():
                     retry.extend(albums[position:])
                     break
-                if not genres.get(artist) or artist in handled:
+                if not genres.get(artist) or completed.get(artist):
+                    continue
+                if artist in completed:
+                    # Its files were just asked and not all done: the album is kept, the artist's set may be the recorded one again at the next pass
+                    retry.append((artist, album))
                     continue
                 counts["albums"] += 1
                 try:
@@ -496,10 +555,14 @@ class GenreTags:
         root = os.path.realpath(settings.music_dir)
         if not os.path.isabs(path) or os.path.commonpath([os.path.realpath(path), root]) != root:
             raise ValueError(f"not under {settings.music_dir}")
-        if time.time() - os.stat(path).st_mtime < settings.settle_seconds:
+        if -settings.settle_seconds < time.time() - os.stat(path).st_mtime < settings.settle_seconds:
             return "waiting"
-        current = read_genres(path)
-        wanted = merge(current, genres)
+        current, held = read_genres(path, genres)
+        for genre in genres:
+            if genre not in held and genre not in self.unheld:
+                self.unheld.add(genre)
+                log(f"{genre}: an MP3 genre frame cannot hold this genre, it is not written to MP3 files")
+        wanted = merge(current, held)
         if wanted == current:
             return None
         # Recorded before the write, cleared after it: a pass killed in between is seen by the next one
@@ -531,7 +594,7 @@ class GenreTags:
             status = json.loads(body)["subsonic-response"]["status"]
             if status != "ok":
                 raise ValueError(f"status {status}: {body[:300]!r}")
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as error:
             # str() of an HTTPError or URLError holds the code or the reason, never the URL and its token
             log(f"could not ask Navidrome for a scan (its own next scan will catch up): {type(error).__name__}: {error}")
 

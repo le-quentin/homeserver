@@ -14,7 +14,8 @@ failures=0
 
 fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 
-mkdir -p "$WORK/config" "$WORK/$ALBUM" "$WORK/out"
+ODD="music/Other/Album"
+mkdir -p "$WORK/config" "$WORK/$ALBUM" "$WORK/$ODD" "$WORK/out"
 
 echo "== building the image"
 docker build -q -t "$CHECK_IMAGE" - < "$LIDARR_DIR/Dockerfile" > "$WORK/out/build" 2>&1 \
@@ -34,13 +35,14 @@ in_check() {
 
 echo "== the image: $(in_check "python3 -c 'import sys, mutagen; print(\"python\", sys.version.split()[0] + \", mutagen\", mutagen.version_string)'")"
 
-# What ffmpeg cannot write: several genres as separate values, a cover in an Ogg file, an ID3v2.2 tag, a numeric genre atom in an M4A (an MP3 with an ID3v1 tag alone, ffmpeg can)
+# What ffmpeg cannot write: several genres as separate values, a cover in an Ogg file, an ID3v2.2 tag, an ID3v2 tag beside an ID3v1 tag that says something else, a numeric genre atom in an M4A (an MP3 with an ID3v1 tag alone, ffmpeg can)
 cat > "$WORK/out/make.py" <<'EOF'
 import base64
 import sys
 
+from mutagen.apev2 import APEv2
 from mutagen.flac import FLAC, Picture
-from mutagen.id3 import TCON
+from mutagen.id3 import ID3, TALB, TCON
 from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4
 from mutagen.oggopus import OggOpus
@@ -80,6 +82,49 @@ size = bytes([(len(body) >> shift) & 0x7F for shift in (21, 14, 7, 0)])
 with open(f"{folder}/v22.mp3", "wb") as file:
     file.write(b"ID3\x02\x00\x00" + size + body + open(f"{folder}/notag.mp3", "rb").read())
 
+# An ID3v2 tag that holds the album only, then an ID3v1 tag with another album, a comment and more that the v2 tag lacks, and the genre 12 (Other)
+def field(text, length):
+    return text.encode("latin-1").ljust(length, b"\x00")
+
+v1 = b"TAG" + field("Old title", 30) + field("Old artist", 30) + field("Old album", 30) + b"1987" + field("Old comment", 28) + b"\x00\x07\x0c"
+assert len(v1) == 128, len(v1)
+for name, version in (("v23v1.mp3", 3), ("v24v1.mp3", 4)):
+    with open(f"{folder}/{name}", "wb") as file:
+        file.write(open(f"{folder}/notag.mp3", "rb").read())
+    tags = ID3()
+    tags.add(TALB(encoding=1 if version == 3 else 3, text=["Album"]))
+    tags.save(f"{folder}/{name}", v1=0, v2_version=version)
+    with open(f"{folder}/{name}", "ab") as file:
+        file.write(v1)
+
+# No ID3v1 tag, but "TAG" in the last bytes, where mutagen's save would look for one; and an APEv2 tag at the end, whose "APETAGEX" holds a "TAG" too. The bytes of the latter are kept apart to be compared after the pass
+for name in ("falsev1.mp3", "ape.mp3"):
+    with open(f"{folder}/{name}", "wb") as file:
+        file.write(open(f"{folder}/notag.mp3", "rb").read())
+    tags = ID3()
+    tags.add(TALB(encoding=3, text=["Album"]))
+    tags.save(f"{folder}/{name}", v1=0, v2_version=4)
+with open(f"{folder}/falsev1.mp3", "ab") as file:
+    file.write(b"TAG" + bytes(range(1, 41)))
+size = len(open(f"{folder}/ape.mp3", "rb").read())
+ape = APEv2()
+ape["Title"] = "Title"
+ape.save(f"{folder}/ape.mp3")
+with open("/out/ape.end", "wb") as file:
+    file.write(open(f"{folder}/ape.mp3", "rb").read()[size:])
+
+# Apart, for the artist whose genres an ID3 genre frame does not all read back as themselves: a FLAC and MP3s, two of them with an empty genre between two others
+odd = sys.argv[2]
+audio = FLAC(f"{odd}/flac.flac")
+audio["genre"] = ["Rock"]
+audio.save()
+for name, version, genres in (("numeric.mp3", 4, ["Rock"]), ("empty23.mp3", 3, ["Rock", "", "Pop"]), ("empty24.mp3", 4, ["Rock", "", "Pop"])):
+    with open(f"{odd}/{name}", "wb") as file:
+        file.write(open(f"{folder}/notag.mp3", "rb").read())
+    tags = ID3()
+    tags.add(TCON(encoding=1 if version == 3 else 3, text=genres))
+    tags.save(f"{odd}/{name}", v1=0, v2_version=version, v23_sep=None)
+
 # A numeric genre atom (gnre, 18: Rock, the ID3v1 number plus one) in place of the text one ffmpeg wrote for "ZZ": the same size
 path = f"{folder}/gnre.m4a"
 data = bytearray(open(path, "rb").read())
@@ -111,7 +156,11 @@ for path in sorted(sys.argv[1:]):
     genres = []
     if isinstance(audio, MP3):
         # As they are in the file, without mutagen's translation to v2.4
-        audio = MP3(path, translate=False)
+        audio = MP3(path, translate=False, load_v1=False)
+        with open(path, "rb") as file:
+            end = file.read()[-128:]
+        if len(end) == 128 and end.startswith(b"TAG"):
+            lines.append("ID3V1 " + end.hex())
         if audio.tags is not None:
             lines.append("VERSION " + ".".join(str(number) for number in audio.tags.version))
             for key in sorted(audio.tags.keys()):
@@ -156,15 +205,16 @@ in_tools "
   $SILENCE $TAGS -c:a libvorbis vorbis.ogg &&
   $SILENCE $TAGS -c:a libopus -b:a 64k opus.opus &&
   $SILENCE $TAGS wav.wav &&
-  python3 /out/make.py /$ALBUM
+  $SILENCE $TAGS /$ODD/flac.flac &&
+  python3 /out/make.py /$ALBUM /$ODD
 " || fail "could not generate the files"
 
 # Usage: audio_md5 <name of the run>: the md5 of the decoded audio of each file, by ffmpeg
 audio_md5() {
   in_tools "cd /$ALBUM && for file in *; do echo \"\$file \$(ffmpeg -loglevel error -i \"\$file\" -map 0:a -f md5 -)\"; done" > "$WORK/out/$1.audio" 2>&1
 }
-# Usage: dump <name of the run>: what mutagen reads of each file, in the image built
-dump() { in_check "python3 /out/dump.py /$ALBUM/*" > "$WORK/out/$1.tags" 2>&1 || fail "could not read the files ($1): $(tail -n 3 "$WORK/out/$1.tags")"; }
+# Usage: dump <name of the run> [folder, default the album]: what mutagen reads of each file, in the image built
+dump() { in_check "python3 /out/dump.py /${2:-$ALBUM}/*" > "$WORK/out/$1.tags" 2>&1 || fail "could not read the files ($1): $(tail -n 3 "$WORK/out/$1.tags")"; }
 # Usage: others <name of the run>: its dump without what the pass may change, and without the tagless file (it gets a tag)
 others() { grep -v -e "$(printf '\t')GENRE" -e '^notag\.mp3' "$WORK/out/$1.tags"; }
 # Usage: expect_line <name of the run> <file> <line>: the dump of the run has this line for the file
@@ -185,16 +235,26 @@ expect_line before v23.mp3 "VERSION 2.3.0"
 expect_line before v23-joined.mp3 "VERSION 2.3.0"
 expect_line before v23-joined.mp3 "GENRES Rock/soundtrack"
 expect_line before v22.mp3 "VERSION 2.2.0"
-expect_line before v1.mp3 "VERSION 1.1"
+expect_line before v1.mp3 "TAGS none"
+grep -q "^v1\.mp3$(printf '\t')ID3V1 " "$WORK/out/before.tags" || fail "v1.mp3 should carry an ID3v1 tag"
+for file in v23v1.mp3 v24v1.mp3; do
+  grep -q "^$file$(printf '\t')ID3V1 " "$WORK/out/before.tags" || fail "$file should carry an ID3v1 tag beside its ID3v2 tag"
+  [ "$(grep -c "^$file$(printf '\t')" "$WORK/out/before.tags")" -eq 5 ] || fail "$file should hold the album only in its ID3v2 tag: $(grep "^$file$(printf '\t')" "$WORK/out/before.tags" | cut -f 2 | cut -c 1-80 | tr '\n' ';')"
+done
+expect_line before v23v1.mp3 "VERSION 2.3.0"
+expect_line before v24v1.mp3 "VERSION 2.4.0"
 expect_line before notag.mp3 "TAGS none"
 expect_line before gnre.m4a "GENRE ATOMS gnre=1 text=0"
 expect_line before wav.wav "TYPE WAVE"
+for file in falsev1.mp3 ape.mp3; do expect_line before "$file" "VERSION 2.4.0"; done
+grep -q APETAGEX "$WORK/out/ape.end" && tail -c "$(wc -c < "$WORK/out/ape.end")" "$WORK/$ALBUM/ape.mp3" | cmp -s - "$WORK/out/ape.end" \
+  || fail "ape.mp3 should end with an APEv2 tag before the pass"
 [ "$(others before | grep -c '^flac\.flac')" -ge 14 ] || fail "the FLAC should carry a dozen tags and a cover: $(grep -c '^flac\.flac' "$WORK/out/before.tags") line(s)"
 for file in flac.flac v24.mp3 v23.mp3 v23-joined.mp3 m4a.m4a gnre.m4a vorbis.ogg opus.opus; do
   grep "^$file$(printf '\t')" "$WORK/out/before.tags" | grep -qi -e 'PICTURE' -e 'APIC' -e 'covr' -e 'metadata_block_picture' \
     || fail "$file should embed a cover before the pass"
 done
-cp "$WORK/$ALBUM/wav.wav" "$WORK/$ALBUM/v22.mp3" "$WORK/$ALBUM/v1.mp3" "$WORK/out/"
+cp "$WORK/$ALBUM/wav.wav" "$WORK/$ALBUM/v22.mp3" "$WORK/$ALBUM/v1.mp3" "$WORK/$ALBUM/falsev1.mp3" "$WORK/out/"
 
 # The artist carries two genre tags and one that is not: its genres are OST and Soundtrack, in that order
 cat > "$WORK/config/config.xml" <<'EOF'
@@ -217,11 +277,11 @@ EOF
   echo ']}'
 } > "$WORK/out/lidarr.json"
 
-# Usage: genre_pass <name of the run>: one pass, as the service runs it but once, against the fakes started in the same container; SETTLE_SECONDS=0 since the files were just made. Its log goes to $WORK/out/<name>.log, a line a scan asked to $WORK/out/<name>.scans.
+# Usage: genre_pass <name of the run> [name of the fake Lidarr's data, default lidarr]: one pass, as the service runs it but once, against the fakes started in the same container; SETTLE_SECONDS=0 since the files were just made. Its log goes to $WORK/out/<name>.log, a line a scan asked to $WORK/out/<name>.scans.
 genre_pass() {
   : > "$WORK/out/$1.scans"
   in_check "
-    python3 /check/fakes.py serve /out/lidarr.json 8686 4533 /out/$1.scans &
+    python3 /check/fakes.py serve /out/${2:-lidarr}.json 8686 4533 /out/$1.scans &
     fakes=\$!
     tries=0
     until curl -s -f -o /dev/null -H 'X-Api-Key: fake-api-key' http://127.0.0.1:8686/api/v1/tag/detail; do
@@ -243,6 +303,10 @@ dump after
 
 # One added at the end, one replaced in place, the others kept
 for file in flac.flac v24.mp3 v23.mp3 m4a.m4a vorbis.ogg opus.opus; do expect_line after "$file" "GENRES Rock|Soundtrack|OST"; done
+# An ID3v1 tag beside the ID3v2 one: the genre goes in the v2 tag, which gets no other frame, and the v1 tag stays byte for byte (both compared with every other tag below)
+for file in v23v1.mp3 v24v1.mp3; do expect_line after "$file" "GENRES OST|Soundtrack"; done
+expect_line after v23v1.mp3 "VERSION 2.3.0"
+expect_line after v24v1.mp3 "VERSION 2.4.0"
 # The genres of an ID3 tag are separate values of its frame, in v2.3 as in v2.4
 expect_line after v24.mp3 "GENRE FRAME text=['Rock', 'Soundtrack', 'OST'] encoding=3"
 expect_line after v23.mp3 "GENRE FRAME text=['Rock', 'Soundtrack', 'OST'] encoding=1"
@@ -255,20 +319,23 @@ expect_line after notag.mp3 "GENRES OST|Soundtrack"
 # A numeric genre atom is read as its name, and written back as a text atom
 expect_line after gnre.m4a "GENRES Rock|OST|Soundtrack"
 expect_line after gnre.m4a "GENRE ATOMS gnre=0 text=1"
+# An APEv2 tag at the end of an MP3: the genre is written and the tag stays byte for byte at the end
+expect_line after ape.mp3 "GENRES OST|Soundtrack"
+tail -c "$(wc -c < "$WORK/out/ape.end")" "$WORK/$ALBUM/ape.mp3" | cmp -s - "$WORK/out/ape.end" || fail "the APEv2 tag at the end of ape.mp3 should be unchanged"
 # Every other tag, the cover and the version of each ID3 tag
 others before > "$WORK/out/before.others"
 others after > "$WORK/out/after.others"
 cmp -s "$WORK/out/before.others" "$WORK/out/after.others" \
   || fail "nothing but the genres should change: $(diff "$WORK/out/before.others" "$WORK/out/after.others" | cut -c 1-400 | tr '\n' ';')"
-[ "$(wc -l < "$WORK/out/before.audio")" -eq 12 ] || fail "the audio of the 12 files should have been read: $(cat "$WORK/out/before.audio")"
+[ "$(wc -l < "$WORK/out/before.audio")" -eq 16 ] || fail "the audio of the 16 files should have been read: $(cat "$WORK/out/before.audio")"
 cmp -s "$WORK/out/before.audio" "$WORK/out/after.audio" \
   || fail "the audio should not change: $(diff "$WORK/out/before.audio" "$WORK/out/after.audio" | tr '\n' ';')"
-for file in wav.wav v22.mp3 v1.mp3; do
+for file in wav.wav v22.mp3 v1.mp3 falsev1.mp3; do
   cmp -s "$WORK/out/$file" "$WORK/$ALBUM/$file" || fail "$file should be untouched, byte for byte"
   expect_logged pass1 "/$ALBUM/$file: skipped"
 done
-expect_logged pass1 "1 artist(s), 0 album(s): 9 file(s) written, 0 failed, 0 waiting, 3 skipped"
-[ "$(wc -l < "$WORK/out/pass1.log")" -eq 4 ] || fail "the first pass should log 4 lines"
+expect_logged pass1 "1 artist(s), 0 album(s): 12 file(s) written, 0 failed, 0 waiting, 4 skipped"
+[ "$(wc -l < "$WORK/out/pass1.log")" -eq 5 ] || fail "the first pass should log 5 lines"
 [ "$(wc -l < "$WORK/out/pass1.scans")" -eq 1 ] || fail "the first pass should ask for one scan"
 grep -q '"writing": null' "$WORK/config/genre-tags.json" && grep -q '"1": \["genre-_ost", "genre-soundtrack"\]' "$WORK/config/genre-tags.json" \
   || fail "the state should hold the artist and no file being written: $(cat "$WORK/config/genre-tags.json" 2>&1)"
@@ -282,12 +349,41 @@ genre_pass pass2
 cmp -s "$WORK/out/before.md5" "$WORK/out/after.md5" || fail "the second pass should change no file: $(diff "$WORK/out/before.md5" "$WORK/out/after.md5" | tr '\n' ';')"
 modified="$(find "$WORK/$ALBUM" -newer "$WORK/out/marker")"
 [ -z "$modified" ] || fail "the second pass should modify no file, got: $modified"
-expect_logged pass2 "1 artist(s), 0 album(s): 0 file(s) written, 0 failed, 0 waiting, 3 skipped"
+expect_logged pass2 "1 artist(s), 0 album(s): 0 file(s) written, 0 failed, 0 waiting, 4 skipped"
 [ "$(wc -l < "$WORK/out/pass2.scans")" -eq 0 ] || fail "the second pass should ask for no scan"
 
+echo "== another artist: genres an ID3 genre frame does not read back as themselves, and empty genres"
+{
+  echo '{"tags": [{"id": 1, "label": "genre-80", "artistIds": [2]}, {"id": 2, "label": "genre-_cr", "artistIds": [2]}, {"id": 3, "label": "genre-_ost", "artistIds": [2]}, {"id": 4, "label": "genre-_rx", "artistIds": [2]}],'
+  echo ' "history": [], "trackfiles": ['
+  number=0
+  for file in "$WORK/$ODD"/*; do
+    [ "$number" -eq 0 ] || echo ','
+    number=$((number + 1))
+    printf '  {"id": %s, "artistId": 2, "albumId": 20, "path": "/%s/%s"}' "$number" "$ODD" "${file##*/}"
+  done
+  echo ']}'
+} > "$WORK/out/odd.json"
+rm -f "$WORK/config/genre-tags.json"
+genre_pass odd1 odd
+dump odd "$ODD"
+# A FLAC holds them all; an MP3 gets the others only, and keeps its empty value
+expect_line odd flac.flac "GENRES Rock|80|CR|OST|RX"
+expect_line odd numeric.mp3 "GENRES Rock|OST"
+expect_line odd empty23.mp3 "GENRE FRAME text=['Rock', '', 'Pop', 'OST'] encoding=1"
+expect_line odd empty24.mp3 "GENRE FRAME text=['Rock', '', 'Pop', 'OST'] encoding=3"
+expect_logged odd1 "1 artist(s), 0 album(s): 4 file(s) written, 0 failed, 0 waiting"
+for genre in 80 CR RX; do expect_logged odd1 " $genre: an MP3 genre frame cannot hold this genre"; done
+rm -f "$WORK/config/genre-tags.json"
+(cd "$WORK/$ODD" && md5sum ./*) > "$WORK/out/before.md5"
+genre_pass odd2 odd
+(cd "$WORK/$ODD" && md5sum ./*) > "$WORK/out/after.md5"
+cmp -s "$WORK/out/before.md5" "$WORK/out/after.md5" || fail "a second pass should change none of these files: $(diff "$WORK/out/before.md5" "$WORK/out/after.md5" | tr '\n' ';')"
+
 if [ "$failures" -gt 0 ]; then
-  for run in pass1 pass2; do echo "-- the log of $run"; sed 's/^/    /' "$WORK/out/$run.log"; done
+  for run in pass1 pass2 odd1 odd2; do echo "-- the log of $run"; sed 's/^/    /' "$WORK/out/$run.log"; done
   echo "-- the files after the first pass"; grep -e GENRE -e VERSION -e TAGS -e TYPE "$WORK/out/after.tags" | sed 's/^/    /'
+  grep -e GENRE "$WORK/out/odd.tags" | sed 's/^/    /'
   echo "$failures failure(s)"
   exit 1
 fi
