@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
-# Genre tags: writes into the files of an artist, as genres, the artist's Lidarr tags that start with "genre-".
+# Genre tags: writes into the files of an artist, as genres, the artist's Lidarr tags that start with "genre-", and puts right the form of the genres of every file it handles (several genres joined by ";" in one value, genre numbers).
 #
-# Why: Lidarr's tags are internal labels, never written to files, and Navidrome reads genres from the files only. A genre declared on an artist in Lidarr (a tag) had to be written again by hand in Picard. Every 5 minutes, a pass asks Lidarr which artists carry "genre-..." tags and what was imported or retagged since the previous pass, and writes the genre field of the files concerned, nothing else of them:
+# Why: Lidarr's tags are internal labels, never written to files, and Navidrome reads genres from the files only. A genre declared on an artist in Lidarr (a tag) had to be written again by hand in Picard. And Lidarr writes several genres as one value joined by ";", sometimes with ID3v1 genre numbers: Navidrome splits a value at ";" only when the field has no other value, and shows a number as a genre. Every 5 minutes, a pass asks Lidarr which artists carry "genre-..." tags and what was imported or retagged since the previous pass, and writes the genre field of the files concerned, nothing else of them:
 # - the rule, from a tag's label to a genre, is mechanical: no genre is known here. The prefix "genre-" is removed, the rest is cut at each "-", an empty word is dropped, a word that starts with "_" loses it and is written in capitals, any other word gets a capital first letter: "genre-_uk-garage" gives "UK Garage". Lidarr stores a label in lower case, hence the "_". The genres of an artist follow the alphabetical order of its labels.
-# - a genre is added, never removed: it goes at the end of the genres the file has, except when the file already has it whatever the case: the first such value takes the tag's spelling, at its place, and the others go. A file that is already right is not written.
-# - an ID3 genre frame reads some strings as a reference to a genre of ID3v1 ("80" is "Folk", "CR" is "Cover", "RX" is "Remix"): a genre of an artist that such a frame does not read back as itself, asked of mutagen, is not written to MP3 files, which is logged once a pass; the artist's other genres are, and the other formats get it. An empty value of the frame is kept, except in a frame that also holds such a reference.
+# - the form of the genres of a file is put right first, in every format: each value of its genre field is cut at every ";", each piece trimmed, an empty piece dropped, a piece that is a genre number replaced by the name mutagen has for it (no table here), and of the genres equal whatever the case the first is kept, at its place, with its spelling. "/" and "," are never cut: "Hip Hop/Rap" is one genre. In an MP3 a piece is read as mutagen reads an ID3 genre frame that holds it ("17" and "(17)" are "Rock", "(137)(9)Speed Metal" gives three genres, "CR" is "Cover", "RX" is "Remix"); in the other formats only a piece made of digits is a number ("(Live)" and "CR" stay). A name mutagen gives is read again until it gives itself ("(17)80" is "Rock" and "Folk"), so that what is written is not changed by the next handling. A piece is kept whole, as it is, and logged once a pass, when one of its numbers is not known to mutagen, when its names do not settle within a few readings, or when it holds a line break in an MP3, where mutagen's reading would stop.
+# - a genre of the artist is added, never removed: it goes at the end of the genres the file has, except when the file already has it whatever the case: the first such value takes the tag's spelling, at its place, and the others go. A file that is already right is not written.
+# - a genre of an artist that the form rule would not leave as it is in a file's format is not written to the files of that format, which is logged once a pass: it would be turned into another genre at the next handling, and added again. In an MP3: "80", "CR", "RX"; in the other formats: a number mutagen knows ("80"). The artist's other genres are written.
 # - Lidarr is asked first (GET tag/detail, GET history/since, with the API key of /config/config.xml). When it cannot be reached or answers anything unexpected, the pass does nothing at all and the state is not touched.
 # - an artist whose set of "genre-..." labels is not the one last applied to it has all its files handled (GET trackfile?artistId=); the set is recorded only once every file is done. A set that is now empty is recorded and nothing is read: no genre is removed.
-# - a history record of an import or a retag (trackFileImported, trackFileRetagged) of an artist that has genres leads to its album, whose files are all handled (GET trackfile?albumId=). History is asked from the mark of the last complete pass moved back by 10 minutes, and a record is new when its id is above the last one handled: Lidarr dates a record before it inserts it.
+# - a history record of an import or a retag (trackFileImported, trackFileRetagged) leads to its album, whose files are all handled (GET trackfile?albumId=), with the genres of its artist or, for an artist that carries no "genre-..." tag, for their form alone. History is asked from the mark of the last complete pass moved back by 10 minutes, and a record is new when its id is above the last one handled: Lidarr dates a record before it inserts it.
 # - a file modified less than 60 seconds ago waits for the next pass: Lidarr may still be writing it, and two writers on one file is what damages it. A date 60 seconds or more in the future is no sign of that, and does not wait.
 # - a file mutagen does not open, or of a type not handled (handled: FLAC, MP3, M4A, Ogg Vorbis, Opus), is logged once as skipped. So is an MP3 whose tag is neither ID3v2.3 nor ID3v2.4: mutagen saves only these two, and writing it would rewrite the whole tag in another version.
-# - an ID3 tag keeps its version, and several genres are separate values of the genre frame in both versions (in v2.3, separated by a null and not joined by "/", which would be read back as one genre). An MP3 is read without mutagen's translation to v2.4, so that a v2.3 tag is saved with the frames it had (TYER stays TYER). An MP3 with no ID3 tag gets a v2.4 tag that holds the genre only. An ID3v1 tag beside the ID3v2 one is neither read nor updated: its 128 bytes are put back after the save, so that it stays byte for byte what it was. An MP3 whose only tag is ID3v1 is skipped. So is one with "TAG" in its last 131 bytes anywhere but at the start of an ID3v1 tag or in "APETAGEX": mutagen would take these bytes for an ID3v1 tag and overwrite them. A genre string is never split here: the genres are the list mutagen gives.
+# - an ID3 tag keeps its version, and several genres are separate values of the genre frame in both versions (in v2.3, separated by a null and not joined by "/", which would be read back as one genre). An MP3 is read without mutagen's translation to v2.4, so that a v2.3 tag is saved with the frames it had (TYER stays TYER). An MP3 with no ID3 tag gets a v2.4 tag that holds the genre only. An ID3v1 tag beside the ID3v2 one is neither read nor updated: its 128 bytes are put back after the save, so that it stays byte for byte what it was. An MP3 whose only tag is ID3v1 is skipped. So is one with "TAG" in its last 131 bytes anywhere but at the start of an ID3v1 tag or in "APETAGEX": mutagen would take these bytes for an ID3v1 tag and overwrite them. The genres of an MP3 are read as its frame holds them, not as mutagen names them, so that a number is seen and written as its name.
 # - a file that fails is logged, does not stop the others, and keeps its artist out of the state or its album in the list to try again. The file being written is recorded in the state before the write and cleared after it: a pass that finds one says that this file may be damaged (mutagen writes in place) and tries its album again.
 # - a stop (TERM, INT) is noticed between two files: the pass ends there, the mark in the history does not move, and what was finished is kept.
 # - when at least one file was written, Navidrome is asked for a scan (startScan of the Subsonic API, with a salted token, never the password). A failed request changes nothing else.
-# The library is never walked. The log goes to stderr: one line for a pass that wrote, failed, skipped or left files waiting, one line a failed file when it is not the failure the previous pass logged for it, nothing for a pass with nothing to do.
+# - the catch-up puts right the files Lidarr already has, which a pass reaches only through an import, a retag or a tag: "cleanup" asks Lidarr for its artists (GET artist) and, artist by artist in the order of their identifiers, for their files, and gives on stdout one line a file a catch-up would write, "<path><TAB><genres before><TAB><genres after>", the values of a field joined by " | ", a tab, a line break or a backslash of a path or of a genre shown escaped (\t, \n, \r, \\); it writes nothing, and what else it says (a file skipped or failed, a piece of a genre kept whole, its counts) goes to stderr. Its status is 1 when Lidarr did not answer, for the artists or for the files of one of them. A file modified less than 60 seconds ago is listed: the catch-up writes it once it is settled. "cleanup --write" writes no music file either: it leaves a request, the file /config/genre-tags.cleanup, and exits.
+# - a pass that finds the request carries the catch-up out after its usual work: every file of every artist of Lidarr is handled as a tagged artist's is, with the genres of its artist or none, the same guards and the same state, but for the files that usual work just wrote, which are left alone. The loop is thus the only writer of the files and of the state, and a stop of the container waits for the file being written. The album of a file that fails or waits is kept to try again. The request is removed once the walk reached its last artist and the pass saved its state; it is kept, and the walk done again at the next pass (a file already right is read and not written), when a stop came, when Lidarr did not answer for the artists or for the files of one of them, or when the state could not be written. Removing the request cancels the catch-up, before the next artist when it runs.
+# The library is never walked: the catch-up too asks Lidarr for its files. The log goes to stderr: one line for a pass that wrote, failed, skipped or left files waiting, one line a failed file when it is not the failure the previous pass logged for it, one line a genre of an artist that a format cannot hold and a piece of a genre kept whole, for a catch-up one line when it starts, one an artist that had a file written, failed, waiting or skipped, and one when it ends, with its counts, nothing for a pass with nothing to do.
 #
-# Usage: genre-tags.py [loop|once]. Config through the environment, see Settings below.
-# Python 3.11 and later, the standard library only; mutagen is imported by read_genres, write_genres and what they call alone, so that the rest loads without it.
+# Usage: genre-tags.py [loop|once|cleanup [--write]]. Config through the environment, see Settings below.
+# Python 3.11 and later, the standard library only; mutagen is imported by read_genres, write_genres, genre_names and what they call alone, so that the rest loads without it.
 
 import datetime
 import hashlib
@@ -39,6 +42,8 @@ HISTORY_EVENTS = ("trackFileImported", "trackFileRetagged")
 HISTORY_OVERLAP = datetime.timedelta(minutes=10)
 DATE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 TIMEOUT = 30
+# The times the names a piece of a genre gives are read again before the piece is taken as one that never settles
+NAMING_ROUNDS = 5
 
 
 def log(message):
@@ -82,6 +87,41 @@ def merge(genres, wanted):
         else:
             result.append(genre)
     return result
+
+
+def settled_names(piece, kind):
+    """The names of a piece, each read again until it gives itself: what is written is not changed by the next handling. None when a name is not one genre_names can give, or when the names do not settle."""
+    names = [piece]
+    for _ in range(NAMING_ROUNDS):
+        again = []
+        for name in names:
+            given = genre_names(name, kind)
+            if given is None:
+                return None
+            again.extend(part.strip() for part in given if part.strip())
+        if again == names:
+            return names
+        names = again
+    return None
+
+
+def clean(values, kind, unknown=None):
+    """The genres that the values of a file's genre field give, in a file of this kind: each value cut at every ";", a piece trimmed, an empty one dropped, a piece replaced by its names, and of the names equal whatever the case the first kept. A piece that cannot be named to its end is kept as it is, and added to unknown when given."""
+    genres = []
+    for value in values:
+        for piece in value.split(";"):
+            piece = piece.strip()
+            if not piece:
+                continue
+            names = settled_names(piece, kind)
+            if names is None:
+                names = [piece]
+                if unknown is not None:
+                    unknown.append(piece)
+            for name in names:
+                if name.casefold() not in [known.casefold() for known in genres]:
+                    genres.append(name)
+    return genres
 
 
 # The files: the only part that needs mutagen
@@ -159,26 +199,39 @@ def _put_back_id3v1(path, tag):
         file.write(tag)
 
 
-def read_genres(path, wanted):
-    """The genres of a file, as the list mutagen gives, and those of wanted that its format can hold. Raises Skipped for a file to leave alone."""
+def read_genres(path):
+    """The values of the genre field of a file, as the file holds them, and the kind of the file (id3, vorbis, mp4). Raises Skipped for a file to leave alone."""
     audio, kind = _open(path)
-    held = list(wanted)
-    if kind == "id3":
-        from mutagen.id3 import TCON
-
-        held = [genre for genre in wanted if TCON(encoding=3, text=[genre]).genres == [genre]]
     if audio.tags is None:
-        return [], held
+        return [], kind
     if kind == "id3":
+        # The text of the frame, not mutagen's reading of it (genres), which names the numbers: a frame that holds "(17)" must be seen as other than "Rock"
         frame = audio.tags.get("TCON")
-        if frame is None:
-            return [], held
-        genres = frame.genres
-        # genres drops the empty values: when it does nothing else to the frame's, they are taken as they are, so that an empty one stays
-        if genres == [value for value in frame.text if value]:
-            genres = frame.text
-        return list(genres), held
-    return list(audio.tags.get("genre" if kind == "vorbis" else "\xa9gen", [])), held
+        return ([] if frame is None else list(frame.text)), kind
+    # A numeric genre atom of an M4A (gnre) is given by mutagen as its name, under the key of the text atom
+    return list(audio.tags.get("genre" if kind == "vorbis" else "\xa9gen", [])), kind
+
+
+def genre_names(piece, kind):
+    """The names a piece of a genre value gives in a file of this kind, None when it holds a number mutagen does not know or, in an MP3, a line break."""
+    # The (n) prefix and the CR and RX references are notations of ID3: elsewhere only a piece made of digits is a number
+    if kind != "id3" and not (piece.isascii() and piece.isdigit()):
+        return [piece]
+    # mutagen's reading of an ID3 genre stops at a line break: what follows it would be lost
+    if "\n" in piece:
+        return None
+    from mutagen.id3 import TCON
+
+    try:
+        names = TCON(encoding=3, text=[piece]).genres
+    except ValueError:
+        # A digit that is not a decimal one, such as an exponent: mutagen takes it for a number and cannot read it
+        return None
+    if names == [piece]:
+        return names
+    if not names or "Unknown" in names:
+        return None
+    return names
 
 
 def write_genres(path, genres):
@@ -291,6 +344,10 @@ class Lidarr:
         path = "history/since?" + urllib.parse.urlencode({"date": date.strftime(DATE_FORMAT)})
         return self.get_list(path, {"id": int, "date": str, "eventType": str, "artistId": int, "albumId": int})
 
+    def artists(self):
+        """The artists of Lidarr, in the order of their identifiers."""
+        return sorted(self.get_list("artist", {"id": int, "artistName": str}), key=lambda artist: artist["id"])
+
     def track_files(self, name, identifier):
         return self.get_list(f"trackfile?{name}={identifier}", {"path": str, "albumId": int})
 
@@ -376,6 +433,8 @@ class Settings:
         self.lidarr_url = environment.get("LIDARR_URL", "")
         self.music_dir = environment.get("MUSIC_DIR") or "/music"
         self.state_file = environment.get("STATE_FILE") or "/config/genre-tags.json"
+        # The request of a catch-up: left by "cleanup --write", carried out and removed by a pass
+        self.cleanup_request = environment.get("CLEANUP_REQUEST") or "/config/genre-tags.cleanup"
         self.interval = float(environment.get("INTERVAL") or 300)
         # A file modified more recently may still be written by Lidarr
         self.settle_seconds = float(environment.get("SETTLE_SECONDS") or 60)
@@ -395,11 +454,15 @@ class GenreTags:
         self.trouble = None  # what kept the previous pass from doing anything
         self.failures = {}  # what failed in the previous pass, and how
         self.skipped = set()  # the files already logged as skipped
-        self.unheld = set()  # the genres logged in this pass as ones an MP3 cannot hold
+        self.unheld = set()  # the genres logged in this pass as ones a format cannot hold, each with whether the format is an MP3
+        self.unknown = set()  # the genre numbers logged in this pass as ones mutagen does not know
+        self.wrote = set()  # the files this pass wrote
 
     def run_pass(self):
         settings = self.settings
         self.unheld = set()
+        self.unknown = set()
+        self.wrote = set()
         started = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
         try:
             state = load_state(settings.state_file)
@@ -428,7 +491,9 @@ class GenreTags:
         last_id = state["history"]["last_id"]
         genres = {artist: artist_genres(artist_labels) for artist, artist_labels in labels.items()}
         counts = {"artists": 0, "albums": 0, "written": 0, "failed": 0, "waiting": 0, "skipped": 0}
+        caught_up = {"artists": 0, "files": 0, "written": 0, "failed": 0, "waiting": 0, "skipped": 0}
         failures = {}
+        walked = False  # a catch-up reached its last artist: its request is to be removed
 
         albums = [(album["artistId"], album["albumId"]) for album in state["retry_albums"]]
         writing = state["writing"]
@@ -466,7 +531,7 @@ class GenreTags:
                 if self.stop.is_set():
                     retry.extend(albums[position:])
                     break
-                if not genres.get(artist) or completed.get(artist):
+                if completed.get(artist):
                     continue
                 if artist in completed:
                     # Its files were just asked and not all done: the album is kept, the artist's set may be the recorded one again at the next pass
@@ -474,14 +539,18 @@ class GenreTags:
                     continue
                 counts["albums"] += 1
                 try:
-                    if not self.handle(state, lidarr, "albumId", album, artist, genres[artist], counts, failures):
+                    if not self.handle(state, lidarr, "albumId", album, artist, genres.get(artist, []), counts, failures):
                         retry.append((artist, album))
                 except NotFound:
                     pass  # an album Lidarr no longer knows is dropped
+
+            # The catch-up, when it is asked: every file of every artist
+            if os.path.exists(settings.cleanup_request) and not self.stop.is_set():
+                walked = self.catch_up(state, lidarr, genres, caught_up, failures, retry)
         except StateNotWritten as error:
             log(f"cannot write {settings.state_file}, the pass ends there: {error}")
             self.failures = failures
-            if counts["written"]:
+            if counts["written"] or caught_up["written"]:
                 self.request_scan()
             return
 
@@ -493,7 +562,7 @@ class GenreTags:
                 + (f", {counts['skipped']} skipped" if counts["skipped"] else "")
                 + (" (stopped before the end)" if stopped else "")
             )
-        if counts["written"]:
+        if counts["written"] or caught_up["written"]:
             self.request_scan()
         state["retry_albums"] = [{"artistId": artist, "albumId": album} for artist, album in dict.fromkeys(retry)]
         if not stopped:
@@ -502,6 +571,15 @@ class GenreTags:
             save_state(settings.state_file, state)
         except OSError as error:
             log(f"cannot write {settings.state_file}: {error}")
+            return
+        # Only now: until the state is saved, the albums the catch-up leaves to try again are in memory alone
+        if walked:
+            try:
+                os.remove(settings.cleanup_request)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                log(f"cannot remove {settings.cleanup_request}, the catch-up is done again at every pass until it is removed by hand: {error}")
 
     def in_trouble(self, message):
         if message != self.trouble:
@@ -516,7 +594,7 @@ class GenreTags:
             log(f"{what}: failed, tried again at the next pass: {message}")
 
     def handle(self, state, lidarr, name, identifier, artist, genres, counts, failures):
-        """Applies the genres to every file of an artist or of an album. True when all of them are done: none failed, none waits, and no stop came."""
+        """Puts right the form of the genres of every file of an artist or of an album, and adds these genres, the artist's. True when all of them are done: none failed, none waits, and no stop came."""
         try:
             files = lidarr.track_files(name, identifier)
         except NotFound:
@@ -527,11 +605,19 @@ class GenreTags:
         except LidarrError as error:
             self.fail(failures, f"{'artist' if name == 'artistId' else 'album'} {identifier}", error)
             return False
+        return self.handle_files(state, files, artist, genres, counts, failures)
+
+    def handle_files(self, state, files, artist, genres, counts, failures, unfinished=None, leave=()):
+        """Handles these files of an artist, as handle says. The album of a file that failed or waits is added to unfinished when given. A file whose path is in leave is counted as read, and nothing more."""
         done = True
         for file in files:
             if self.stop.is_set():
                 return False
             path = file["path"]
+            if "files" in counts:
+                counts["files"] += 1
+            if path in leave:
+                continue
             try:
                 outcome = self.handle_file(state, path, genres, artist, file["albumId"])
             except Skipped as reason:
@@ -548,32 +634,164 @@ class GenreTags:
                 counts[outcome] += 1
             if outcome in ("failed", "waiting"):
                 done = False
+                if unfinished is not None:
+                    unfinished.append((artist, file["albumId"]))
         return done
+
+    def catch_up(self, state, lidarr, genres, totals, failures, retry):
+        """The catch-up a request asks for: handles every file of every artist of Lidarr, with the genres of its artist or none. The albums of the files that failed or wait are added to retry. True when the walk is complete: it reached the last artist and Lidarr gave the files of each, and the request is then to be removed once retry is saved."""
+        request = self.settings.cleanup_request
+        try:
+            artists = lidarr.artists()
+        except LidarrError as error:
+            self.fail(failures, "the catch-up", error)
+            return False
+        log(f"catch-up: starts, {len(artists)} artist(s)")
+
+        def tally(counts):
+            return f"written, {counts['failed']} failed, {counts['waiting']} waiting" + (f", {counts['skipped']} skipped" if counts["skipped"] else "")
+
+        missed = 0  # the artists whose files Lidarr did not give
+        cancelled = False
+        for artist in artists:
+            if self.stop.is_set():
+                break
+            # Removing the request is how a catch-up is cancelled
+            if not os.path.exists(request):
+                cancelled = True
+                break
+            identifier = artist["id"]
+            totals["artists"] += 1
+            try:
+                files = lidarr.track_files("artistId", identifier)
+            except LidarrError as error:
+                self.fail(failures, f"artist {identifier}", error)
+                missed += 1
+                continue
+            counts = {"files": 0, "written": 0, "failed": 0, "waiting": 0, "skipped": 0}
+            unfinished = []
+            try:
+                # A file the usual work of this pass wrote is right, and would wait as one just modified
+                self.handle_files(state, files, identifier, genres.get(identifier, []), counts, failures, unfinished, leave=self.wrote)
+            finally:
+                # Also when the state can no longer be written: what was written before counts for the scan
+                for name, count in counts.items():
+                    totals[name] += count
+            retry.extend(unfinished)
+            if counts["written"] or counts["failed"] or counts["waiting"] or counts["skipped"]:
+                log(f"catch-up: {artist['artistName']} (artist {identifier}): {counts['written']} file(s) {tally(counts)}")
+
+        result = f"{totals['artists']} artist(s), {totals['files']} file(s) read: {totals['written']} {tally(totals)}"
+        if cancelled:
+            log(f"catch-up: cancelled, its request is gone: {result}")
+        elif self.stop.is_set():
+            log(f"catch-up: stopped before the end, it starts again at the next pass: {result}")
+        elif missed:
+            log(f"catch-up: not done for {missed} artist(s) whose files Lidarr did not give, it starts again at the next pass: {result}")
+        else:
+            log(f"catch-up: done, {result}")
+            return True
+        return False
+
+    def list_cleanup(self):
+        """The list of the files a catch-up would write, on stdout: one line a file, its path, its genres as they are and as they would be written. Writes nothing. Returns the status: 1 when Lidarr did not answer, for the artists or for the files of one of them."""
+        settings = self.settings
+        self.unheld = set()
+        self.unknown = set()
+        try:
+            lidarr = Lidarr(settings.lidarr_config, settings.lidarr_url)
+            genres = {artist: artist_genres(labels) for artist, labels in lidarr.labels_by_artist().items()}
+            artists = lidarr.artists()
+        except LidarrError as error:
+            log(f"Lidarr unreachable or unexpected, nothing listed: {error}")
+            return 1
+        counts = {"files": 0, "to write": 0, "skipped": 0, "failed": 0}
+        missed = 0
+        for artist in artists:
+            try:
+                files = lidarr.track_files("artistId", artist["id"])
+            except LidarrError as error:
+                log(f"artist {artist['id']}: failed: {error}")
+                missed += 1
+                continue
+            for file in files:
+                path = file["path"]
+                counts["files"] += 1
+                try:
+                    self.check_path(path)
+                    change = self.change_of(path, genres.get(artist["id"], []))
+                except Skipped as reason:
+                    counts["skipped"] += 1
+                    log(f"{path}: skipped, {reason}")
+                except Exception as error:
+                    counts["failed"] += 1
+                    log(f"{path}: failed: {type(error).__name__}: {error}")
+                else:
+                    if change is not None:
+                        counts["to write"] += 1
+                        print("\t".join([shown(path), *(" | ".join(shown(genre) for genre in side) for side in change)]))
+        log(
+            f"{len(artists)} artist(s), {counts['files']} file(s) read: {counts['to write']} to write, {counts['skipped']} skipped, {counts['failed']} failed"
+            + (f"; the list is not whole: Lidarr did not give the files of {missed} artist(s)" if missed else "")
+        )
+        return 1 if missed else 0
+
+    def check_path(self, path):
+        root = os.path.realpath(self.settings.music_dir)
+        if not os.path.isabs(path) or os.path.commonpath([os.path.realpath(path), root]) != root:
+            raise ValueError(f"not under {self.settings.music_dir}")
 
     def handle_file(self, state, path, genres, artist, album):
         settings = self.settings
-        root = os.path.realpath(settings.music_dir)
-        if not os.path.isabs(path) or os.path.commonpath([os.path.realpath(path), root]) != root:
-            raise ValueError(f"not under {settings.music_dir}")
+        self.check_path(path)
         if -settings.settle_seconds < time.time() - os.stat(path).st_mtime < settings.settle_seconds:
             return "waiting"
-        current, held = read_genres(path, genres)
-        for genre in genres:
-            if genre not in held and genre not in self.unheld:
-                self.unheld.add(genre)
-                log(f"{genre}: an MP3 genre frame cannot hold this genre, it is not written to MP3 files")
-        wanted = merge(current, held)
-        if wanted == current:
+        change = self.change_of(path, genres)
+        if change is None:
             return None
         # Recorded before the write, cleared after it: a pass killed in between is seen by the next one
         state["writing"] = {"path": path, "artistId": artist, "albumId": album}
         self.save(state)
         try:
-            write_genres(path, wanted)
+            write_genres(path, change[1])
         finally:
             state["writing"] = None
             self.save(state)
+        self.wrote.add(path)
         return "written"
+
+    def change_of(self, path, genres):
+        """What a file whose artist has these genres is to be written with: the values of its genre field and the genres it must have, None when it is not to be written."""
+        values, kind = read_genres(path)
+        unknown = []
+        current = clean(values, kind, unknown)
+        for piece in unknown:
+            if piece not in self.unknown:
+                self.unknown.add(piece)
+                if "\n" in piece:
+                    reason = "holds a line break"
+                elif genre_names(piece, kind) is None:
+                    reason = "holds a genre number mutagen does not know"
+                else:
+                    reason = "is read by mutagen as another genre at each reading"
+                # repr: a line break in the piece stays on the line
+                log(f"{path}: {piece!r} {reason}, it is kept as it is")
+        # The genres of the artist that this format holds: those the form rule leaves as they are
+        held = []
+        for genre in genres:
+            if clean([genre], kind) == [genre]:
+                held.append(genre)
+            elif (genre, kind == "id3") not in self.unheld:
+                self.unheld.add((genre, kind == "id3"))
+                if kind == "id3":
+                    log(f"{genre}: an MP3 genre frame cannot hold this genre, it is not written to MP3 files")
+                else:
+                    log(f"{genre}: a genre number is turned into the genre's name, it is not written to the files that are not MP3")
+        wanted = merge(current, held)
+        # A field with nothing left (it held empty pieces only) is left as it is: no genre is not written
+        if wanted == values or not wanted:
+            return None
+        return values, wanted
 
     def save(self, state):
         try:
@@ -611,16 +829,62 @@ class GenreTags:
                 return
 
 
+def shown(text):
+    """A path or a genre as a line of the catch-up's list shows it: on one line, and with no tab."""
+    return text.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+
+
+def request_cleanup(settings):
+    """Leaves the request of a catch-up, for the loop to carry out. Returns the status."""
+    request = settings.cleanup_request
+    try:
+        file = open(request, "x", encoding="utf-8")
+    except FileExistsError:
+        print(f"{request} is already there: a catch-up is asked or runs, nothing changed. Follow it in the container's log (docker logs), remove the file to cancel it.", file=sys.stderr)
+        return 0
+    except OSError as error:
+        print(f"cannot leave the request {request}: {error}", file=sys.stderr)
+        return 1
+    try:
+        with file:
+            file.write(f"catch-up asked {datetime.datetime.now(datetime.timezone.utc).strftime(DATE_FORMAT)}\n")
+    except OSError as error:
+        message = f"cannot leave the request {request}: {error}"
+        # The file is there, and its presence alone asks for the catch-up
+        try:
+            os.remove(request)
+        except FileNotFoundError:
+            pass
+        except OSError as removal:
+            message += f". It may be there all the same, since it could not be removed ({removal}), and a catch-up would then run: remove it by hand (docker exec lidarr rm {request})"
+        print(message, file=sys.stderr)
+        return 1
+    print(
+        f"Catch-up asked ({request}): the loop carries it out at its next pass, within {settings.interval:g} seconds, and writes the files that cleanup lists. "
+        "Follow it in the container's log (docker logs), from 'catch-up: starts' to 'catch-up: done'. Remove the file to cancel it.",
+        file=sys.stderr,
+    )
+    return 0
+
+
 def main(arguments):
     mode = arguments[0] if arguments else "loop"
-    if len(arguments) > 1 or mode not in ("loop", "once"):
-        print(f"Usage: {sys.argv[0]} [loop|once]", file=sys.stderr)
+    options = arguments[1:]
+    if mode not in ("loop", "once", "cleanup") or options not in ([], ["--write"]) or (options and mode != "cleanup"):
+        print(f"Usage: {sys.argv[0]} [loop|once|cleanup [--write]]", file=sys.stderr)
         return 2
     try:
         settings = Settings(os.environ)
     except ValueError as error:
         print(error, file=sys.stderr)
         return 2
+    if mode == "cleanup":
+        # No handler of a stop: neither writes a music file, and the list is to be interrupted as any command
+        if options:
+            return request_cleanup(settings)
+        # A character the output cannot encode is shown escaped, and does not end the list
+        sys.stdout.reconfigure(errors="backslashreplace")
+        return GenreTags(settings).list_cleanup()
     passes = GenreTags(settings)
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda *_: passes.stop.set())

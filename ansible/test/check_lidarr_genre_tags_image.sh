@@ -1,8 +1,8 @@
 #!/bin/sh
 # Checks the genre pass of Lidarr (playbooks/apps/lidarr/genre-tags.py) in the image its Dockerfile builds, in two parts.
-# First on real files: the python and the mutagen of that image write the genres of throwaway files of every format handled, and nothing else of them (the other tags, the embedded cover, the version of an ID3 tag, the audio). The files are made with the ffmpeg and the mutagen of the beets image (Lidarr's has no ffmpeg); Lidarr and Navidrome are the fakes of check_lidarr_genre_tags.py, run in the same container as the pass.
-# Then the container as the deployment starts it (genre-tags.service as a custom service of the image, a real Lidarr on an empty /config): the service is taken and runs the pass as abc, the pass accepts the real answers of Lidarr's API, a stop takes a few seconds and exits 0; and the same files on the official image, which has no python: the service says so once and Lidarr runs.
-# Needs docker and the internet (it pulls the two images when they are missing, and the build downloads py3-mutagen from Alpine's mirrors): this is why it is not in run_all.sh. Run it by hand after changing genre-tags.py's two functions that touch the files, genre-tags.service, the Dockerfile or the image's version. It builds the image under a throwaway tag and removes it at its end, with the one container it starts.
+# First on real files: the python and the mutagen of that image write the genres of throwaway files of every format handled, and nothing else of them (the other tags, the embedded cover, the version of an ID3 tag, the audio), and put right the form of the genres of files that hold real values (several genres joined by ";", genre numbers), with the names the image's mutagen gives; and the catch-up on the same real values: cleanup lists them and writes nothing, a request left by cleanup --write and one pass write them as the pass above did, byte for byte, and the list is then empty. The files are made with the ffmpeg and the mutagen of the beets image (Lidarr's has no ffmpeg); Lidarr and Navidrome are the fakes of check_lidarr_genre_tags.py, run in the same container as the pass.
+# Then the container as the deployment starts it (genre-tags.service as a custom service of the image, a real Lidarr on an empty /config): the service is taken and runs the pass as abc, the pass accepts the real answers of Lidarr's API, a request of a catch-up left through docker exec, as abc as documented and then as root (docker's default, the worst case), is taken and removed by the loop, a stop takes a few seconds and exits 0; and the same files on the official image, which has no python: the service says so once and Lidarr runs.
+# Needs docker and the internet (it pulls the two images when they are missing, and the build downloads py3-mutagen from Alpine's mirrors): this is why it is not in run_all.sh. Run it by hand after changing genre-tags.py's three functions that need mutagen (read_genres, write_genres, genre_names) or the form rule (clean), the catch-up, genre-tags.service, the Dockerfile or the image's version. It builds the image under a throwaway tag and removes it at its end, with the one container it starts.
 
 CHECK_IMAGE="homelab-lidarr-check"
 TOOLS_IMAGE="lscr.io/linuxserver/beets:2.15.0-ls366"
@@ -19,7 +19,14 @@ failures=0
 fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 
 ODD="music/Other/Album"
-mkdir -p "$WORK/config" "$WORK/$ALBUM" "$WORK/$ODD" "$WORK/out"
+# The files of the form rule: those of an artist with no tag, and those of a tagged one
+FORM="music/Plain/Album"
+FORMTAGGED="music/Tagged/Album"
+# ID3 notations and a line break, apart so that the counts of the table hold
+NOTATION="music/Notation/Album"
+# The files of the form rule once more, as they are before any pass, for the catch-up
+CATCHUP="music/Catchup"
+mkdir -p "$WORK/config" "$WORK/$ALBUM" "$WORK/$ODD" "$WORK/$FORM" "$WORK/$FORMTAGGED" "$WORK/$NOTATION" "$WORK/$CATCHUP/Plain/Album" "$WORK/$CATCHUP/Tagged/Album" "$WORK/out"
 
 echo "== building the image"
 docker build -q -t "$CHECK_IMAGE" - < "$LIDARR_DIR/Dockerfile" > "$WORK/out/build" 2>&1 \
@@ -42,6 +49,7 @@ echo "== the image: $(in_check "python3 -c 'import sys, mutagen; print(\"python\
 # What ffmpeg cannot write: several genres as separate values, a cover in an Ogg file, an ID3v2.2 tag, an ID3v2 tag beside an ID3v1 tag that says something else, a numeric genre atom in an M4A (an MP3 with an ID3v1 tag alone, ffmpeg can)
 cat > "$WORK/out/make.py" <<'EOF'
 import base64
+import shutil
 import sys
 
 from mutagen.apev2 import APEv2
@@ -138,6 +146,44 @@ data[start:start + 4] = b"gnre"
 data[start + 12:start + 16] = b"\x00\x00\x00\x00"
 data[start + 20:start + 22] = b"\x00\x12"
 open(path, "wb").write(data)
+
+# The form of the genres, on the real values of the table of docs/work/genre-form-cleanup/notes.md: for an artist with no tag (form), and for one tagged OST and Soundtrack (tagged). A row that names no format is an MP3, as ID3v2.3 and as ID3v2.4. Each file is a copy of one above, with its tags and its cover
+form, tagged = sys.argv[3], sys.argv[4]
+
+def mp3s(target, name, genres):
+    for version in (3, 4):
+        copy = f"{target}/{name}2{version}.mp3"
+        shutil.copy(f"{folder}/v2{version}.mp3", copy)
+        audio = MP3(copy, translate=False)
+        audio.tags.setall("TCON", [TCON(encoding=1 if version == 3 else 3, text=genres)])
+        audio.save(v1=1, v2_version=version, v23_sep=None)
+
+mp3s(form, "row1-", ["Arena Rock;Art Rock;1;Glam Rock;79;13;Pop Rock;92;17;Music Hall;Baroque Pop"])
+mp3s(form, "row2-", ["(137)(9)(17)Speed Metal;144"])
+mp3s(form, "row3-", ["(40)Art Rock;17"])
+mp3s(form, "row4-", ["(26)Art Rock;1;3;8;13;Pop Rock;67;Psychedelic Pop;93;17;Art Pop;Progressive Pop;32;Merseybeat"])
+mp3s(tagged, "joined-", ["Electronic;Metal;Rock", "OST", "Soundtrack"])
+mp3s(tagged, "right-", ["Classical", "OST", "Soundtrack"])
+mp3s(form, "case-", ["Rock; rock ;;Hip Hop/Rap", "ROCK"])
+mp3s(form, "unknown-", ["Rock;250"])
+# Not a row of the table: a frame that holds a number between brackets alone
+mp3s(form, "bare-", ["(17)"])
+for name, genres in (("folk.flac", ["Contemporary Folk;Folk Rock;Progressive Folk;Progressive Rock;Rock"]), ("live.flac", ["(Live);17;CR"])):
+    shutil.copy(f"{folder}/flac.flac", f"{form}/{name}")
+    audio = FLAC(f"{form}/{name}")
+    audio["genre"] = genres
+    audio.save()
+shutil.copy(f"{folder}/m4a.m4a", f"{form}/glam.m4a")
+audio = MP4(f"{form}/glam.m4a")
+audio["\xa9gen"] = ["Glam Rock;Rock"]
+audio.save()
+# The numeric genre atom, for an artist with no genre
+shutil.copy(path, f"{form}/gnre.m4a")
+
+# A notation mutagen reads as another one, and a line break, where its reading of a genre stops
+notation = sys.argv[5]
+mp3s(notation, "double-", ["(17)80"])
+mp3s(notation, "break-", ["Rock\nPop"])
 EOF
 
 # Reads the files straight with mutagen, one "<file><tab><line>" a line: the version of an ID3 tag, every tag (a long value, such as a cover, as its md5), and on lines that start with GENRE what the pass may change
@@ -210,12 +256,12 @@ in_tools "
   $SILENCE $TAGS -c:a libopus -b:a 64k opus.opus &&
   $SILENCE $TAGS wav.wav &&
   $SILENCE $TAGS /$ODD/flac.flac &&
-  python3 /out/make.py /$ALBUM /$ODD
+  python3 /out/make.py /$ALBUM /$ODD /$FORM /$FORMTAGGED /$NOTATION
 " || fail "could not generate the files"
 
-# Usage: audio_md5 <name of the run>: the md5 of the decoded audio of each file, by ffmpeg
+# Usage: audio_md5 <name of the run> [folder, default the album]: the md5 of the decoded audio of each file, by ffmpeg
 audio_md5() {
-  in_tools "cd /$ALBUM && for file in *; do echo \"\$file \$(ffmpeg -loglevel error -i \"\$file\" -map 0:a -f md5 -)\"; done" > "$WORK/out/$1.audio" 2>&1
+  in_tools "cd /${2:-$ALBUM} && for file in *; do echo \"\$file \$(ffmpeg -loglevel error -i \"\$file\" -map 0:a -f md5 -)\"; done" > "$WORK/out/$1.audio" 2>&1
 }
 # Usage: dump <name of the run> [folder, default the album]: what mutagen reads of each file, in the image built
 dump() { in_check "python3 /out/dump.py /${2:-$ALBUM}/*" > "$WORK/out/$1.tags" 2>&1 || fail "could not read the files ($1): $(tail -n 3 "$WORK/out/$1.tags")"; }
@@ -314,7 +360,7 @@ expect_line after v24v1.mp3 "VERSION 2.4.0"
 # The genres of an ID3 tag are separate values of its frame, in v2.3 as in v2.4
 expect_line after v24.mp3 "GENRE FRAME text=['Rock', 'Soundtrack', 'OST'] encoding=3"
 expect_line after v23.mp3 "GENRE FRAME text=['Rock', 'Soundtrack', 'OST'] encoding=1"
-# A string joined by "/" is one genre for mutagen, and is not split: both genres are added beside it
+# A string joined by "/" is one genre, never cut at "/": both genres are added beside it
 expect_line after v23-joined.mp3 "GENRES Rock/soundtrack|OST|Soundtrack"
 # The tagless MP3 gets a v2.4 tag that holds the genre only
 expect_line after notag.mp3 "VERSION 2.4.0"
@@ -371,18 +417,225 @@ echo "== another artist: genres an ID3 genre frame does not read back as themsel
 rm -f "$WORK/config/genre-tags.json"
 genre_pass odd1 odd
 dump odd "$ODD"
-# A FLAC holds them all; an MP3 gets the others only, and keeps its empty value
-expect_line odd flac.flac "GENRES Rock|80|CR|OST|RX"
+# A FLAC holds them all but the number, which would be turned into its name; an MP3 gets the others only, and loses its empty value
+expect_line odd flac.flac "GENRES Rock|CR|OST|RX"
 expect_line odd numeric.mp3 "GENRES Rock|OST"
-expect_line odd empty23.mp3 "GENRE FRAME text=['Rock', '', 'Pop', 'OST'] encoding=1"
-expect_line odd empty24.mp3 "GENRE FRAME text=['Rock', '', 'Pop', 'OST'] encoding=3"
+expect_line odd empty23.mp3 "GENRE FRAME text=['Rock', 'Pop', 'OST'] encoding=1"
+expect_line odd empty24.mp3 "GENRE FRAME text=['Rock', 'Pop', 'OST'] encoding=3"
 expect_logged odd1 "1 artist(s), 0 album(s): 4 file(s) written, 0 failed, 0 waiting"
 for genre in 80 CR RX; do expect_logged odd1 " $genre: an MP3 genre frame cannot hold this genre"; done
+expect_logged odd1 " 80: a genre number is turned into the genre's name, it is not written to the files that are not MP3"
 rm -f "$WORK/config/genre-tags.json"
 (cd "$WORK/$ODD" && md5sum ./*) > "$WORK/out/before.md5"
 genre_pass odd2 odd
 (cd "$WORK/$ODD" && md5sum ./*) > "$WORK/out/after.md5"
 cmp -s "$WORK/out/before.md5" "$WORK/out/after.md5" || fail "a second pass should change none of these files: $(diff "$WORK/out/before.md5" "$WORK/out/after.md5" | tr '\n' ';')"
+
+echo "== the form of the genres: an import of an artist with no tag, and a tagged artist, on the real values"
+# Artist 3 has no tag: its album is reached through a history record, which a state makes new (a first pass handles no record). Artist 4 is tagged OST and Soundtrack
+{
+  echo '{"tags": [{"id": 1, "label": "genre-soundtrack", "artistIds": [4]}, {"id": 2, "label": "genre-_ost", "artistIds": [4]}],'
+  echo ' "history": [{"id": 1, "date": "2026-01-01T00:00:00Z", "eventType": "trackFileImported", "artistId": 3, "albumId": 30}], "trackfiles": ['
+  number=0
+  for file in "$WORK/$FORM"/* "$WORK/$FORMTAGGED"/*; do
+    [ "$number" -eq 0 ] || echo ','
+    number=$((number + 1))
+    case "$file" in
+      "$WORK/$FORM"/*) printf '  {"id": %s, "artistId": 3, "albumId": 30, "path": "/%s/%s"}' "$number" "$FORM" "${file##*/}" ;;
+      *) printf '  {"id": %s, "artistId": 4, "albumId": 40, "path": "/%s/%s"}' "$number" "$FORMTAGGED" "${file##*/}" ;;
+    esac
+  done
+  echo ']}'
+} > "$WORK/out/form.json"
+form_state() { echo '{"version": 1, "history": {"since": "2026-01-01T00:00:00Z", "last_id": 0}, "artists": {}, "retry_albums": [], "writing": null}' > "$WORK/config/genre-tags.json"; }
+# Usage: expect_frame <name of the run> <name of the two MP3s, without their version> <the text of their genre frame, as python shows a list>
+expect_frame() {
+  expect_line "$1" "${2}23.mp3" "GENRE FRAME text=$3 encoding=1"
+  expect_line "$1" "${2}24.mp3" "GENRE FRAME text=$3 encoding=3"
+}
+audio_md5 form-before "$FORM"
+audio_md5 tagged-before "$FORMTAGGED"
+dump form-before "$FORM"
+dump tagged-before "$FORMTAGGED"
+# The values before, as the table gives them
+expect_frame form-before row1- "['Arena Rock;Art Rock;1;Glam Rock;79;13;Pop Rock;92;17;Music Hall;Baroque Pop']"
+expect_frame form-before row2- "['(137)(9)(17)Speed Metal;144']"
+expect_frame form-before row3- "['(40)Art Rock;17']"
+expect_frame form-before row4- "['(26)Art Rock;1;3;8;13;Pop Rock;67;Psychedelic Pop;93;17;Art Pop;Progressive Pop;32;Merseybeat']"
+expect_frame tagged-before joined- "['Electronic;Metal;Rock', 'OST', 'Soundtrack']"
+expect_frame tagged-before right- "['Classical', 'OST', 'Soundtrack']"
+expect_frame form-before case- "['Rock; rock ;;Hip Hop/Rap', 'ROCK']"
+expect_frame form-before unknown- "['Rock;250']"
+expect_frame form-before bare- "['(17)']"
+expect_line form-before folk.flac "GENRES Contemporary Folk;Folk Rock;Progressive Folk;Progressive Rock;Rock"
+expect_line form-before live.flac "GENRES (Live);17;CR"
+expect_line form-before glam.m4a "GENRES Glam Rock;Rock"
+expect_line form-before gnre.m4a "GENRES Rock"
+expect_line form-before gnre.m4a "GENRE ATOMS gnre=1 text=0"
+expect_line form-before row1-23.mp3 "VERSION 2.3.0"
+expect_line form-before row1-24.mp3 "VERSION 2.4.0"
+(cd "$WORK/music" && md5sum Plain/Album/* Tagged/Album/*) > "$WORK/out/form-before.md5"
+# Kept as they are now, for the catch-up below
+cp -p "$WORK/$FORM"/* "$WORK/$CATCHUP/Plain/Album/" && cp -p "$WORK/$FORMTAGGED"/* "$WORK/$CATCHUP/Tagged/Album/" || fail "could not copy the files of the form rule for the catch-up"
+form_state
+genre_pass form1 form
+audio_md5 form-after "$FORM"
+audio_md5 tagged-after "$FORMTAGGED"
+dump form-after "$FORM"
+dump tagged-after "$FORMTAGGED"
+(cd "$WORK/music" && md5sum Plain/Album/* Tagged/Album/*) > "$WORK/out/form-after.md5"
+# The values after, as the table gives them, to the letter: a row that differs is put to the user, never adjusted
+expect_frame form-after row1- "['Arena Rock', 'Art Rock', 'Classic Rock', 'Glam Rock', 'Hard Rock', 'Pop', 'Pop Rock', 'Progressive Rock', 'Rock', 'Music Hall', 'Baroque Pop']"
+expect_frame form-after row2- "['Heavy Metal', 'Metal', 'Rock', 'Speed Metal', 'Thrash Metal']"
+expect_frame form-after row3- "['Alt. Rock', 'Art Rock', 'Rock']"
+expect_frame form-after row4- "['Ambient', 'Art Rock', 'Classic Rock', 'Dance', 'Jazz', 'Pop', 'Pop Rock', 'Psychedelic', 'Psychedelic Pop', 'Psychedelic Rock', 'Rock', 'Art Pop', 'Progressive Pop', 'Classical', 'Merseybeat']"
+expect_frame tagged-after joined- "['Electronic', 'Metal', 'Rock', 'OST', 'Soundtrack']"
+# Unchanged, not written
+expect_frame tagged-after right- "['Classical', 'OST', 'Soundtrack']"
+expect_frame form-after case- "['Rock', 'Hip Hop/Rap']"
+# A number mutagen does not know is kept as it is, and logged
+expect_frame form-after unknown- "['Rock', '250']"
+expect_logged form1 "'250' holds a genre number mutagen does not know, it is kept as it is"
+expect_line form-after folk.flac "GENRES Contemporary Folk|Folk Rock|Progressive Folk|Progressive Rock|Rock"
+# Outside an MP3 only a bare number is one: the brackets and the reference stay
+expect_line form-after live.flac "GENRES (Live)|Rock|CR"
+expect_line form-after glam.m4a "GENRES Glam Rock|Rock"
+# A frame that holds a number between brackets alone is written as its name
+expect_frame form-after bare- "['Rock']"
+# A numeric genre atom, for an artist with no genre: nothing of its genres changes, the file is not written
+expect_line form-after gnre.m4a "GENRES Rock"
+expect_line form-after gnre.m4a "GENRE ATOMS gnre=1 text=0"
+for file in Plain/Album/gnre.m4a Tagged/Album/right-23.mp3 Tagged/Album/right-24.mp3; do
+  [ -n "$(grep -F "$file" "$WORK/out/form-before.md5")" ] && [ "$(grep -F "$file" "$WORK/out/form-before.md5")" = "$(grep -F "$file" "$WORK/out/form-after.md5")" ] \
+    || fail "$file should not be written, byte for byte"
+done
+# Every other tag, the cover, the version of each ID3 tag, and the audio
+for run in form tagged; do
+  others "$run-before" > "$WORK/out/before.others"
+  others "$run-after" > "$WORK/out/after.others"
+  [ -s "$WORK/out/before.others" ] && cmp -s "$WORK/out/before.others" "$WORK/out/after.others" \
+    || fail "nothing but the genres should change ($run): $(diff "$WORK/out/before.others" "$WORK/out/after.others" | cut -c 1-400 | tr '\n' ';')"
+  cmp -s "$WORK/out/$run-before.audio" "$WORK/out/$run-after.audio" \
+    || fail "the audio should not change ($run): $(diff "$WORK/out/$run-before.audio" "$WORK/out/$run-after.audio" | tr '\n' ';')"
+done
+[ "$(wc -l < "$WORK/out/form-before.audio")" -eq 18 ] || fail "the audio of the 18 files of the artist with no tag should have been read: $(cat "$WORK/out/form-before.audio")"
+[ "$(wc -l < "$WORK/out/tagged-before.audio")" -eq 4 ] || fail "the audio of the 4 files of the tagged artist should have been read: $(cat "$WORK/out/tagged-before.audio")"
+# 17 of the 18 files of the album imported, 2 of the 4 of the tagged artist
+expect_logged form1 "1 artist(s), 1 album(s): 19 file(s) written, 0 failed, 0 waiting"
+[ "$(wc -l < "$WORK/out/form1.log")" -eq 2 ] || fail "the pass should log 2 lines"
+[ "$(wc -l < "$WORK/out/form1.scans")" -eq 1 ] || fail "the pass should ask for one scan"
+# A second pass that handles the same record and the same artist again: every file is read, none is written
+form_state
+genre_pass form2 form
+(cd "$WORK/music" && md5sum Plain/Album/* Tagged/Album/*) > "$WORK/out/form-again.md5"
+cmp -s "$WORK/out/form-after.md5" "$WORK/out/form-again.md5" || fail "a second pass should change none of these files: $(diff "$WORK/out/form-after.md5" "$WORK/out/form-again.md5" | tr '\n' ';')"
+expect_logged form2 "'250' holds a genre number mutagen does not know, it is kept as it is"
+[ "$(wc -l < "$WORK/out/form2.log")" -eq 1 ] || fail "the second pass should log the number it does not know, and nothing else"
+[ "$(wc -l < "$WORK/out/form2.scans")" -eq 0 ] || fail "the second pass should ask for no scan"
+grep -q '"last_id": 1' "$WORK/config/genre-tags.json" || fail "the second pass should have handled the record: $(cat "$WORK/config/genre-tags.json" 2>&1)"
+
+echo "== the catch-up: cleanup lists the real values and writes nothing, a request and one pass write them, and the list is then empty"
+# The files of the form rule as they were before their pass, known to Lidarr as two other artists: 6 has no tag, 7 is tagged OST and Soundtrack. No history: nothing but the catch-up reaches them, once the state holds the tags of artist 7 as applied
+{
+  echo '{"tags": [{"id": 1, "label": "genre-soundtrack", "artistIds": [7]}, {"id": 2, "label": "genre-_ost", "artistIds": [7]}],'
+  echo ' "history": [], "trackfiles": ['
+  number=0
+  for file in "$WORK/$CATCHUP/Plain/Album"/* "$WORK/$CATCHUP/Tagged/Album"/*; do
+    [ "$number" -eq 0 ] || echo ','
+    number=$((number + 1))
+    case "$file" in
+      */Plain/Album/*) printf '  {"id": %s, "artistId": 6, "albumId": 60, "path": "/%s/Plain/Album/%s"}' "$number" "$CATCHUP" "${file##*/}" ;;
+      *) printf '  {"id": %s, "artistId": 7, "albumId": 70, "path": "/%s/Tagged/Album/%s"}' "$number" "$CATCHUP" "${file##*/}" ;;
+    esac
+  done
+  echo ']}'
+} > "$WORK/out/catchup.json"
+catchup_state() { echo '{"version": 1, "history": {"since": "2026-01-01T00:00:00Z", "last_id": 0}, "artists": {"7": ["genre-_ost", "genre-soundtrack"]}, "retry_albums": [], "writing": null}' > "$WORK/config/genre-tags.json"; }
+# Usage: cleanup_list <name of the run>: the list of cleanup against the fakes, as genre_pass runs a pass: its stdout to $WORK/out/<name>.list, its stderr to $WORK/out/<name>.log, a line a scan asked to $WORK/out/<name>.scans
+cleanup_list() {
+  : > "$WORK/out/$1.scans"
+  in_check "
+    python3 /check/fakes.py serve /out/catchup.json 8686 4533 /out/$1.scans &
+    fakes=\$!
+    tries=0
+    until curl -s -f -o /dev/null -H 'X-Api-Key: fake-api-key' http://127.0.0.1:8686/api/v1/tag/detail; do
+      tries=\$((tries + 1)); [ \"\$tries\" -lt 50 ] || { echo 'the fake Lidarr did not start'; exit 1; }
+      sleep 0.2
+    done
+    NAVIDROME_URL=http://127.0.0.1:4533 NAVIDROME_USER=fake-user NAVIDROME_PASSWORD=fake-password SETTLE_SECONDS=0 \
+      python3 /genre-tags/genre-tags.py cleanup > /out/$1.list 2> /out/$1.log
+    status=\$?
+    kill \$fakes
+    exit \$status
+  " > "$WORK/out/$1.out" 2>&1 || fail "the list should end with status 0 ($1): $(tail -n 3 "$WORK/out/$1.out" "$WORK/out/$1.log" 2>&1 | tr '\n' ';')"
+}
+# Usage: expect_listed <name of the run> <path under the folder of the catch-up> <genres before> <genres after>: the list has this line, to the letter
+expect_listed() {
+  grep -qxF "$(printf '/%s/%s\t%s\t%s' "$CATCHUP" "$2" "$3" "$4")" "$WORK/out/$1.list" || fail "the list ($1) should have '$2: $3 -> $4', got: $(grep -F "/$2" "$WORK/out/$1.list" | tr '\t' '>')"
+}
+catchup_md5() { (cd "$WORK/$CATCHUP" && md5sum Plain/Album/* Tagged/Album/*) > "$WORK/out/$1.md5"; }
+catchup_md5 catchup-before
+cmp -s "$WORK/out/form-before.md5" "$WORK/out/catchup-before.md5" || fail "the files of the catch-up should be those of the form rule before their pass"
+rm -f "$WORK/config/genre-tags.json"
+cleanup_list list1
+# The rows of the table, as the list shows them; a file already right, and the numeric genre atom of an artist with no genre, have no line
+expect_listed list1 Plain/Album/row1-23.mp3 "Arena Rock;Art Rock;1;Glam Rock;79;13;Pop Rock;92;17;Music Hall;Baroque Pop" "Arena Rock | Art Rock | Classic Rock | Glam Rock | Hard Rock | Pop | Pop Rock | Progressive Rock | Rock | Music Hall | Baroque Pop"
+expect_listed list1 Plain/Album/row2-24.mp3 "(137)(9)(17)Speed Metal;144" "Heavy Metal | Metal | Rock | Speed Metal | Thrash Metal"
+expect_listed list1 Plain/Album/row3-23.mp3 "(40)Art Rock;17" "Alt. Rock | Art Rock | Rock"
+expect_listed list1 Plain/Album/row4-24.mp3 "(26)Art Rock;1;3;8;13;Pop Rock;67;Psychedelic Pop;93;17;Art Pop;Progressive Pop;32;Merseybeat" "Ambient | Art Rock | Classic Rock | Dance | Jazz | Pop | Pop Rock | Psychedelic | Psychedelic Pop | Psychedelic Rock | Rock | Art Pop | Progressive Pop | Classical | Merseybeat"
+for version in 23 24; do
+  expect_listed list1 "Tagged/Album/joined-$version.mp3" "Electronic;Metal;Rock | OST | Soundtrack" "Electronic | Metal | Rock | OST | Soundtrack"
+  expect_listed list1 "Plain/Album/case-$version.mp3" "Rock; rock ;;Hip Hop/Rap | ROCK" "Rock | Hip Hop/Rap"
+  expect_listed list1 "Plain/Album/unknown-$version.mp3" "Rock;250" "Rock | 250"
+  expect_listed list1 "Plain/Album/bare-$version.mp3" "(17)" "Rock"
+done
+expect_listed list1 Plain/Album/folk.flac "Contemporary Folk;Folk Rock;Progressive Folk;Progressive Rock;Rock" "Contemporary Folk | Folk Rock | Progressive Folk | Progressive Rock | Rock"
+expect_listed list1 Plain/Album/live.flac "(Live);17;CR" "(Live) | Rock | CR"
+expect_listed list1 Plain/Album/glam.m4a "Glam Rock;Rock" "Glam Rock | Rock"
+[ "$(wc -l < "$WORK/out/list1.list")" -eq 19 ] || fail "the list should have 19 lines, the files the pass wrote: $(wc -l < "$WORK/out/list1.list")"
+[ "$(grep -c "$(printf '^[^\t]*\t[^\t]*\t[^\t]*$')" "$WORK/out/list1.list")" -eq 19 ] || fail "each line of the list should have three fields"
+! grep -q -e '/right-' -e '/gnre\.m4a' "$WORK/out/list1.list" || fail "a file that is not to be written should have no line: $(grep -e '/right-' -e '/gnre\.m4a' "$WORK/out/list1.list" | tr '\t' '>')"
+expect_logged list1 "'250' holds a genre number mutagen does not know, it is kept as it is"
+expect_logged list1 "3 artist(s), 22 file(s) read: 19 to write, 0 skipped, 0 failed"
+[ "$(wc -l < "$WORK/out/list1.log")" -eq 2 ] || fail "the list should say 2 lines on stderr: $(tr '\n' ';' < "$WORK/out/list1.log")"
+# Nothing is written: no file, no state, no request, no scan asked
+catchup_md5 catchup-listed
+cmp -s "$WORK/out/catchup-before.md5" "$WORK/out/catchup-listed.md5" || fail "the list should change no file: $(diff "$WORK/out/catchup-before.md5" "$WORK/out/catchup-listed.md5" | tr '\n' ';')"
+[ ! -e "$WORK/config/genre-tags.json" ] && [ ! -e "$WORK/config/genre-tags.cleanup" ] || fail "the list should leave neither a state nor a request: $(ls "$WORK/config")"
+[ "$(wc -l < "$WORK/out/list1.scans")" -eq 0 ] || fail "the list should ask for no scan"
+# The request, then one pass: the files are written as the pass above wrote the ones they were copied from, byte for byte
+catchup_state
+in_check "NAVIDROME_URL=http://127.0.0.1:4533 NAVIDROME_USER=fake-user NAVIDROME_PASSWORD=fake-password python3 /genre-tags/genre-tags.py cleanup --write" > "$WORK/out/ask.log" 2>&1 \
+  || fail "cleanup --write should end with status 0: $(tail -n 3 "$WORK/out/ask.log")"
+[ -f "$WORK/config/genre-tags.cleanup" ] || fail "cleanup --write should leave the request"
+catchup_md5 catchup-asked
+cmp -s "$WORK/out/catchup-before.md5" "$WORK/out/catchup-asked.md5" || fail "cleanup --write should change no file"
+genre_pass catchup1 catchup
+catchup_md5 catchup-after
+cmp -s "$WORK/out/form-after.md5" "$WORK/out/catchup-after.md5" \
+  || fail "the catch-up should write the files as the pass did, byte for byte: $(diff "$WORK/out/form-after.md5" "$WORK/out/catchup-after.md5" | tr '\n' ';')"
+# The files written are the files listed
+diff "$WORK/out/catchup-before.md5" "$WORK/out/catchup-after.md5" | sed -n 's/^> [0-9a-f]*  //p' | sort > "$WORK/out/catchup.written"
+cut -f 1 "$WORK/out/list1.list" | sed "s|^/$CATCHUP/||" | sort > "$WORK/out/catchup.listed"
+[ -s "$WORK/out/catchup.written" ] && cmp -s "$WORK/out/catchup.written" "$WORK/out/catchup.listed" \
+  || fail "the files written should be the files listed: $(diff "$WORK/out/catchup.listed" "$WORK/out/catchup.written" | tr '\n' ';')"
+expect_logged catchup1 "catch-up: starts, 3 artist(s)"
+expect_logged catchup1 "catch-up: Artist 6 (artist 6): 17 file(s) written, 0 failed, 0 waiting"
+expect_logged catchup1 "catch-up: Artist 7 (artist 7): 2 file(s) written, 0 failed, 0 waiting"
+expect_logged catchup1 "catch-up: done, 3 artist(s), 22 file(s) read: 19 written, 0 failed, 0 waiting"
+[ "$(wc -l < "$WORK/out/catchup1.log")" -eq 5 ] || fail "the pass of the catch-up should log 5 lines: $(tr '\n' ';' < "$WORK/out/catchup1.log")"
+[ "$(wc -l < "$WORK/out/catchup1.scans")" -eq 1 ] || fail "the pass of the catch-up should ask for one scan"
+[ ! -e "$WORK/config/genre-tags.cleanup" ] || fail "the pass should remove the request"
+grep -q '"writing": null' "$WORK/config/genre-tags.json" && grep -q '"retry_albums": \[\]' "$WORK/config/genre-tags.json" || fail "the state should hold no file being written and no album to try again: $(cat "$WORK/config/genre-tags.json" 2>&1)"
+# The list is then empty, and a pass with no request does no catch-up
+cleanup_list list2
+[ ! -s "$WORK/out/list2.list" ] || fail "the list should be empty after the catch-up: $(tr '\t' '>' < "$WORK/out/list2.list" | head -n 3 | tr '\n' ';')"
+expect_logged list2 "3 artist(s), 22 file(s) read: 0 to write, 0 skipped, 0 failed"
+genre_pass catchup2 catchup
+catchup_md5 catchup-again
+cmp -s "$WORK/out/catchup-after.md5" "$WORK/out/catchup-again.md5" || fail "the list and the pass after the catch-up should change no file"
+! grep -q 'catch-up' "$WORK/out/catchup2.log" || fail "a pass with no request should do no catch-up: $(tr '\n' ';' < "$WORK/out/catchup2.log")"
+[ "$(wc -l < "$WORK/out/catchup2.scans")" -eq 0 ] || fail "the pass after the catch-up should ask for no scan"
 
 # The second part: the container itself, as the deployment starts it, with a real Lidarr on an empty /config.
 # Usage: start_lidarr <image> <name of the run>: the two files of the pass, its three variables, an empty folder as /config and one as /music, the current user as PUID/PGID so that the folders can be removed afterwards; waits until Lidarr answers. The first pass starts after 20 seconds, when Lidarr answers (it did after 3 seconds when this was written), then one every 2 seconds.
@@ -439,6 +692,63 @@ stop_lidarr() {
   docker rm -f "$CONTAINER" > /dev/null 2>&1
 }
 
+# Usage: carried_out <requests left so far>: the loop takes the request at its next pass, says when the catch-up starts and ends, and removes it; the passes go on, and have logged these catch-ups and nothing else
+carried_out() {
+  tries=0
+  until container_log caught && [ "$(pass_lines caught | grep -c 'catch-up: done')" -ge "$1" ] && [ ! -e "$REQUEST" ]; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 60 ] || { fail "the loop should carry the catch-up out and remove the request: $(pass_lines caught | tr '\n' ';') $(ls -ln "$REQUEST" 2>&1)"; break; }
+    sleep 0.5
+  done
+  wait_for_passes "$STATE" || fail "passes should go on after the catch-up: $(cat "$STATE" 2>&1)"
+  container_log caught
+  [ "$(pass_lines caught | grep -c 'catch-up: starts, 0 artist(s)$')" -eq "$1" ] || fail "the catch-up should start once a request: $(pass_lines caught | tr '\n' ';')"
+  [ "$(pass_lines caught | grep -c 'catch-up: done, 0 artist(s), 0 file(s) read: 0 written, 0 failed, 0 waiting$')" -eq "$1" ] || fail "the catch-up should end once a request: $(pass_lines caught | tr '\n' ';')"
+  [ "$(pass_lines caught | wc -l)" -eq $((2 * $1)) ] || fail "the passes should log the catch-ups and nothing else: $(pass_lines caught | tr '\n' ';')"
+  [ ! -e "$REQUEST" ] || fail "the request should stay removed"
+}
+
+echo "== ID3 notations and a line break: an import of an artist with no tag"
+{
+  echo '{"tags": [], "history": [{"id": 1, "date": "2026-01-01T00:00:00Z", "eventType": "trackFileImported", "artistId": 5, "albumId": 50}], "trackfiles": ['
+  number=0
+  for file in "$WORK/$NOTATION"/*; do
+    [ "$number" -eq 0 ] || echo ','
+    number=$((number + 1))
+    printf '  {"id": %s, "artistId": 5, "albumId": 50, "path": "/%s/%s"}' "$number" "$NOTATION" "${file##*/}"
+  done
+  echo ']}'
+} > "$WORK/out/notation.json"
+audio_md5 notation-before "$NOTATION"
+dump notation-before "$NOTATION"
+expect_frame notation-before double- "['(17)80']"
+expect_frame notation-before break- "['Rock\nPop']"
+(cd "$WORK/$NOTATION" && md5sum ./*) > "$WORK/out/notation-before.md5"
+form_state
+genre_pass notation1 notation
+audio_md5 notation-after "$NOTATION"
+dump notation-after "$NOTATION"
+(cd "$WORK/$NOTATION" && md5sum ./*) > "$WORK/out/notation-after.md5"
+# Read to its end in one write: no number is left in the file
+expect_frame notation-after double- "['Rock', 'Folk']"
+# Kept whole: the file is not written, what follows the line break is not lost
+expect_frame notation-after break- "['Rock\nPop']"
+[ "$(grep -F break- "$WORK/out/notation-before.md5")" = "$(grep -F break- "$WORK/out/notation-after.md5")" ] || fail "the files with a line break should not be written, byte for byte"
+expect_logged notation1 "'Rock\nPop' holds a line break, it is kept as it is"
+expect_logged notation1 "0 artist(s), 1 album(s): 2 file(s) written, 0 failed, 0 waiting"
+[ "$(wc -l < "$WORK/out/notation1.log")" -eq 2 ] || fail "the pass should log 2 lines: $(tr '\n' ';' < "$WORK/out/notation1.log")"
+others notation-before > "$WORK/out/before.others"
+others notation-after > "$WORK/out/after.others"
+[ -s "$WORK/out/before.others" ] && cmp -s "$WORK/out/before.others" "$WORK/out/after.others" \
+  || fail "nothing but the genres should change (notation): $(diff "$WORK/out/before.others" "$WORK/out/after.others" | cut -c 1-400 | tr '\n' ';')"
+[ -s "$WORK/out/notation-before.audio" ] && cmp -s "$WORK/out/notation-before.audio" "$WORK/out/notation-after.audio" \
+  || fail "the audio should not change (notation): $(diff "$WORK/out/notation-before.audio" "$WORK/out/notation-after.audio" | tr '\n' ';')"
+form_state
+genre_pass notation2 notation
+(cd "$WORK/$NOTATION" && md5sum ./*) > "$WORK/out/notation-again.md5"
+cmp -s "$WORK/out/notation-after.md5" "$WORK/out/notation-again.md5" || fail "a second pass should change none of these files: $(diff "$WORK/out/notation-after.md5" "$WORK/out/notation-again.md5" | tr '\n' ';')"
+[ "$(wc -l < "$WORK/out/notation2.log")" -eq 1 ] || fail "the second pass should log the line break, and nothing else"
+
 echo "== the container, as the deployment starts it: the service, a real Lidarr, a stop"
 if start_lidarr "$CHECK_IMAGE" container; then
   STATE="$WORK/container/config/genre-tags.json"
@@ -457,6 +767,24 @@ if start_lidarr "$CHECK_IMAGE" container; then
   ! grep -q -e 'not owned by root' -e 'write permissions for others' "$WORK/out/started.log" || fail "the image should not warn about the service file, owned by root and mode 0755"
   # The real answers of tag/detail and history/since are accepted: a pass with nothing to do logs nothing
   [ -z "$(pass_lines started)" ] || fail "the passes should log nothing, got: $(pass_lines started | head -n 5 | tr '\n' ';')"
+  # The catch-up, asked as on the host, with the documented commands: as abc, the user of the loop. The list first, against the real answer of Lidarr for its artists (it has none)
+  REQUEST="$WORK/container/config/genre-tags.cleanup"
+  [ "$(docker exec -u abc "$CONTAINER" id -un 2>&1)" = abc ] || fail "docker exec -u abc should run as abc in the container: $(docker exec -u abc "$CONTAINER" id -un 2>&1)"
+  listed="$(docker exec -u abc "$CONTAINER" python3 /genre-tags/genre-tags.py cleanup 2> "$WORK/out/container-list.log")" \
+    || fail "cleanup should end with status 0 against the real Lidarr: $(tail -n 3 "$WORK/out/container-list.log")"
+  [ -z "$listed" ] || fail "the list of an empty Lidarr should be empty: $listed"
+  grep -qF '0 artist(s), 0 file(s) read: 0 to write, 0 skipped, 0 failed' "$WORK/out/container-list.log" || fail "cleanup should say its counts on stderr: $(cat "$WORK/out/container-list.log")"
+  [ ! -e "$REQUEST" ] || fail "cleanup should leave no request"
+  docker exec -u abc "$CONTAINER" python3 /genre-tags/genre-tags.py cleanup --write > "$WORK/out/container-ask.log" 2>&1 \
+    || fail "cleanup --write should end with status 0 in the container: $(tail -n 3 "$WORK/out/container-ask.log")"
+  grep -qF 'Catch-up asked (/config/genre-tags.cleanup)' "$WORK/out/container-ask.log" || fail "cleanup --write should say the request is left: $(cat "$WORK/out/container-ask.log")"
+  carried_out 1
+  # The worst case: a request left by root, docker's default, which the loop removes though it is not its own
+  [ "$(docker exec "$CONTAINER" id -u 2>&1)" = 0 ] || fail "docker exec should run as root by default in the container: $(docker exec "$CONTAINER" id -u 2>&1)"
+  docker exec "$CONTAINER" python3 /genre-tags/genre-tags.py cleanup --write > "$WORK/out/container-ask-root.log" 2>&1 \
+    || fail "cleanup --write should end with status 0 as root: $(tail -n 3 "$WORK/out/container-ask-root.log")"
+  grep -qF 'Catch-up asked (/config/genre-tags.cleanup)' "$WORK/out/container-ask-root.log" || fail "cleanup --write as root should say the request is left: $(cat "$WORK/out/container-ask-root.log")"
+  carried_out 2
   # That silence is not a log that goes nowhere: a state the pass cannot read is said in the container's output
   echo 'not a state' > "$STATE"
   tries=0
@@ -483,12 +811,13 @@ fi
 docker rm -f "$CONTAINER" > /dev/null 2>&1
 
 if [ "$failures" -gt 0 ]; then
-  for run in pass1 pass2 odd1 odd2; do echo "-- the log of $run"; sed 's/^/    /' "$WORK/out/$run.log"; done
-  for run in started container wayback; do
+  for run in pass1 pass2 odd1 odd2 form1 form2 list1 catchup1 list2 catchup2; do echo "-- the log of $run"; sed 's/^/    /' "$WORK/out/$run.log"; done
+  for run in started caught container wayback; do
     [ ! -e "$WORK/out/$run.log" ] || { echo "-- the container's output, $run, without Lidarr's own lines"; grep -v '^\[' "$WORK/out/$run.log" | grep -e genre-tags -e custom -e '^[0-9]' | sed 's/^/    /'; }
   done
   echo "-- the files after the first pass"; grep -e GENRE -e VERSION -e TAGS -e TYPE "$WORK/out/after.tags" | sed 's/^/    /'
   grep -e GENRE "$WORK/out/odd.tags" | sed 's/^/    /'
+  echo "-- the files of the form rule, after their pass"; cat "$WORK/out/form-after.tags" "$WORK/out/tagged-after.tags" 2> /dev/null | grep -e GENRE -e VERSION | sed 's/^/    /'
   echo "$failures failure(s)"
   exit 1
 fi

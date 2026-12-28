@@ -79,11 +79,11 @@ check_backup() {
   fi
 }
 
-# A directory named like an excluded one is kept when it is not at the root of the volume; so is the state of Lidarr's genre pass
+# A directory named like an excluded one is kept when it is not at the root of the volume; so is the state of Lidarr's genre pass, but not the request of its catch-up
 volume lidarr config lidarr.db config.xml genre-tags.json plugins/TypNull/plugin.dll plugins/TypNull/logs/kept.txt \
-  MediaCover/297/poster.jpg MediaCover/Albums/12/cover.jpg Backups/scheduled/lidarr_backup.zip logs/lidarr.txt
+  MediaCover/297/poster.jpg MediaCover/Albums/12/cover.jpg Backups/scheduled/lidarr_backup.zip logs/lidarr.txt genre-tags.cleanup
 check_backup lidarr config lidarr.db config.xml genre-tags.json plugins/TypNull/plugin.dll plugins/TypNull/logs/kept.txt \
-  -- MediaCover/297/poster.jpg MediaCover/Albums/12/cover.jpg Backups/scheduled/lidarr_backup.zip logs/lidarr.txt
+  -- MediaCover/297/poster.jpg MediaCover/Albums/12/cover.jpg Backups/scheduled/lidarr_backup.zip logs/lidarr.txt genre-tags.cleanup
 
 volume jellyfin config config/system.xml data/jellyfin.db data/subtitles/a.srt data/metadata/kept.txt \
   "plugins/Open Subtitles_23.0.0.0/meta.json" metadata/People/A/actor.jpg metadata/library/ab/poster.jpg log/log_20261117.log

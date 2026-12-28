@@ -19,7 +19,7 @@ services:
       - /mnt/media/downloads:/downloads #optional
       # - /mnt/media/soulseek-downloads:/soulseek-downloads #optional
       - /mnt/media/Musique/Albums:/music
-      # The genre pass: writes to the files of an artist, as genres, its Lidarr tags that start with genre-
+      # The genre pass: writes to the files of an artist, as genres, its Lidarr tags that start with genre-, and puts right the form of the genres (a value cut at ";", a genre number named) of the albums Lidarr imports or retags
       - ./genre-tags.py:/genre-tags/genre-tags.py:ro
       # A custom service of the linuxserver image: runs the genre pass in a loop, restarted if it exits
       - ./genre-tags.service:/custom-services.d/genre-tags:ro
