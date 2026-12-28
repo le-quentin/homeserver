@@ -35,4 +35,3 @@
         group: 1000
       loop:
         - /soulseek-downloads
-        - /mnt/media/downloads
