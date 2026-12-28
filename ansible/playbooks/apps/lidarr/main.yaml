@@ -112,5 +112,7 @@
           path: "{{ homelab_app_target_root_dir }}/image"
         force_source: true
       register: lidarr_image_build
+      # In check mode the module cannot build to compare the image and always reports a change, which asked for a recreate: a real one shows on the Dockerfile above
+      changed_when: lidarr_image_build is changed and not ansible_check_mode
       # In check mode before the first deployment the build folder does not exist yet, and the module fails on it before it looks at the mode: the dry run goes on
       ignore_errors: "{{ ansible_check_mode }}"

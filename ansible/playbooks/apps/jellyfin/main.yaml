@@ -62,8 +62,10 @@
             reboot_timeout: 300
             test_command: uptime
           when: gpu_packages is changed
+        # Read-only, and run in check mode too: skipped, it left the id empty in the rendered compose, shown as a change
         - name: "Get id of the render group"
           changed_when: false
+          check_mode: false
           shell: "set -o pipefail && getent group {{ gpu_group }} | cut -d: -f3"
           args:
             executable: /bin/bash

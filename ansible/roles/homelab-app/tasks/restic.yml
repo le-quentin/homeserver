@@ -40,6 +40,9 @@
     build:
       path: "{{ homelab_app_backups_restic_build_dir }}"
     force_source: true
+  register: restic_image_build
+  # In check mode the module cannot build to compare the image and always reports a change: a real one shows on the Dockerfile above
+  changed_when: restic_image_build is changed and not ansible_check_mode
 
 - name: Ensure rclone conf dir exists
   become: true
