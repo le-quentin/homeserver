@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+# Genre tags: writes into the files of an artist, as genres, the artist's Lidarr tags that start with "genre-".
+#
+# Why: Lidarr's tags are internal labels, never written to files, and Navidrome reads genres from the files only. A genre declared on an artist in Lidarr (a tag) had to be written again by hand in Picard. Every 5 minutes, a pass asks Lidarr which artists carry "genre-..." tags and what was imported or retagged since the previous pass, and writes the genre field of the files concerned, nothing else of them:
+# - the rule, from a tag's label to a genre, is mechanical: no genre is known here. The prefix "genre-" is removed, the rest is cut at each "-", an empty word is dropped, a word that starts with "_" loses it and is written in capitals, any other word gets a capital first letter: "genre-_uk-garage" gives "UK Garage". Lidarr stores a label in lower case, hence the "_". The genres of an artist follow the alphabetical order of its labels.
+# - a genre is added, never removed: it goes at the end of the genres the file has, except when the file already has it whatever the case: the first such value takes the tag's spelling, at its place, and the others go. A file that is already right is not written.
+# - an ID3 genre frame reads some strings as a reference to a genre of ID3v1 ("80" is "Folk", "CR" is "Cover", "RX" is "Remix"): a genre of an artist that such a frame does not read back as itself, asked of mutagen, is not written to MP3 files, which is logged once a pass; the artist's other genres are, and the other formats get it. An empty value of the frame is kept, except in a frame that also holds such a reference.
+# - Lidarr is asked first (GET tag/detail, GET history/since, with the API key of /config/config.xml). When it cannot be reached or answers anything unexpected, the pass does nothing at all and the state is not touched.
+# - an artist whose set of "genre-..." labels is not the one last applied to it has all its files handled (GET trackfile?artistId=); the set is recorded only once every file is done. A set that is now empty is recorded and nothing is read: no genre is removed.
+# - a history record of an import or a retag (trackFileImported, trackFileRetagged) of an artist that has genres leads to its album, whose files are all handled (GET trackfile?albumId=). History is asked from the mark of the last complete pass moved back by 10 minutes, and a record is new when its id is above the last one handled: Lidarr dates a record before it inserts it.
+# - a file modified less than 60 seconds ago waits for the next pass: Lidarr may still be writing it, and two writers on one file is what damages it. A date 60 seconds or more in the future is no sign of that, and does not wait.
+# - a file mutagen does not open, or of a type not handled (handled: FLAC, MP3, M4A, Ogg Vorbis, Opus), is logged once as skipped. So is an MP3 whose tag is neither ID3v2.3 nor ID3v2.4: mutagen saves only these two, and writing it would rewrite the whole tag in another version.
+# - an ID3 tag keeps its version, and several genres are separate values of the genre frame in both versions (in v2.3, separated by a null and not joined by "/", which would be read back as one genre). An MP3 is read without mutagen's translation to v2.4, so that a v2.3 tag is saved with the frames it had (TYER stays TYER). An MP3 with no ID3 tag gets a v2.4 tag that holds the genre only. An ID3v1 tag beside the ID3v2 one is neither read nor updated: its 128 bytes are put back after the save, so that it stays byte for byte what it was. An MP3 whose only tag is ID3v1 is skipped. So is one with "TAG" in its last 131 bytes anywhere but at the start of an ID3v1 tag or in "APETAGEX": mutagen would take these bytes for an ID3v1 tag and overwrite them. A genre string is never split here: the genres are the list mutagen gives.
+# - a file that fails is logged, does not stop the others, and keeps its artist out of the state or its album in the list to try again. The file being written is recorded in the state before the write and cleared after it: a pass that finds one says that this file may be damaged (mutagen writes in place) and tries its album again.
+# - a stop (TERM, INT) is noticed between two files: the pass ends there, the mark in the history does not move, and what was finished is kept.
+# - when at least one file was written, Navidrome is asked for a scan (startScan of the Subsonic API, with a salted token, never the password). A failed request changes nothing else.
+# The library is never walked. The log goes to stderr: one line for a pass that wrote, failed, skipped or left files waiting, one line a failed file when it is not the failure the previous pass logged for it, nothing for a pass with nothing to do.
+#
+# Usage: genre-tags.py [loop|once]. Config through the environment, see Settings below.
+# Python 3.11 and later, the standard library only; mutagen is imported by read_genres, write_genres and what they call alone, so that the rest loads without it.
+
+import datetime
+import hashlib
+import http.client
+import json
+import os
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree
+
+PREFIX = "genre-"
+HISTORY_EVENTS = ("trackFileImported", "trackFileRetagged")
+# History is asked from the mark moved back by this much
+HISTORY_OVERLAP = datetime.timedelta(minutes=10)
+DATE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+TIMEOUT = 30
+
+
+def log(message):
+    print(f"{datetime.datetime.now(datetime.timezone.utc).strftime(DATE_FORMAT)} {message}", file=sys.stderr, flush=True)
+
+
+# The rule
+
+
+def genre_of(label):
+    """The genre a tag's label gives, None when it gives none."""
+    if not label.startswith(PREFIX):
+        return None
+    words = []
+    for word in label[len(PREFIX):].split("-"):
+        word = word[1:].upper() if word.startswith("_") else word[:1].upper() + word[1:]
+        if word:
+            words.append(word)
+    return " ".join(words) or None
+
+
+def artist_genres(labels):
+    """The genres of an artist that carries these labels: in the alphabetical order of the labels, two that give the same genre whatever the case giving one, the first."""
+    genres = []
+    for label in sorted(labels):
+        genre = genre_of(label)
+        if genre and genre.casefold() not in [known.casefold() for known in genres]:
+            genres.append(genre)
+    return genres
+
+
+def merge(genres, wanted):
+    """The genres a file must have, from the ones it has and the ones of its artist."""
+    result = list(genres)
+    for genre in wanted:
+        same = [index for index, value in enumerate(result) if value.casefold() == genre.casefold()]
+        if same:
+            result[same[0]] = genre
+            for index in reversed(same[1:]):
+                del result[index]
+        else:
+            result.append(genre)
+    return result
+
+
+# The files: the only part that needs mutagen
+
+
+class Skipped(Exception):
+    """A file left alone: not opened by mutagen, of a type not handled, or with a tag that cannot be saved as it is."""
+
+
+def _open(path):
+    import mutagen
+    from mutagen.flac import FLAC
+    from mutagen.mp3 import MP3
+    from mutagen.mp4 import MP4
+    from mutagen.oggopus import OggOpus
+    from mutagen.oggvorbis import OggVorbis
+
+    try:
+        audio = mutagen.File(path)
+        if isinstance(audio, MP3):
+            # Read again without the translation to v2.4 (a v2.3 tag is then saved with the frames it had) and without the ID3v1 tag, whose fields mutagen would copy into the ID3v2 one
+            audio = MP3(path, translate=False, load_v1=False)
+    except mutagen.MutagenError as error:
+        # mutagen wraps what the system refuses (a file that is gone, no permission): that is a failure, tried again
+        if error.args and isinstance(error.args[0], OSError):
+            raise error.args[0]
+        raise Skipped(f"mutagen does not open it ({error})")
+    if audio is None:
+        raise Skipped("mutagen does not open it")
+    if isinstance(audio, MP3):
+        if _false_id3v1(path):
+            raise Skipped("bytes at its end would be taken for an ID3v1 tag and overwritten")
+        if audio.tags is None and _id3v1(path) is not None:
+            raise Skipped("its only tag is ID3v1: writing it would add an ID3v2 tag")
+        if audio.tags is not None and tuple(audio.tags.version[:2]) not in ((2, 3), (2, 4)):
+            version = ".".join(str(number) for number in audio.tags.version[:2])
+            raise Skipped(f"its tag is ID3v{version}, neither v2.3 nor v2.4: writing it would rewrite the whole tag")
+        return audio, "id3"
+    if isinstance(audio, (FLAC, OggVorbis, OggOpus)):
+        return audio, "vorbis"
+    if isinstance(audio, MP4):
+        return audio, "mp4"
+    raise Skipped(f"its type has no genre field handled ({type(audio).__name__})")
+
+
+def _id3v1(path):
+    """The ID3v1 tag at the end of a file, its 128 bytes, None when there is none."""
+    with open(path, "rb") as file:
+        if file.seek(0, os.SEEK_END) < 128:
+            return None
+        file.seek(-128, os.SEEK_END)
+        end = file.read(128)
+    return end if end.startswith(b"TAG") else None
+
+
+def _false_id3v1(path):
+    """Whether a save by mutagen could take bytes at the end of a file for an ID3v1 tag that is not there."""
+    # mutagen's save (v1=1) takes the first "TAG" of the last 131 bytes, wherever it is, except the one of "APETAGEX", accepts a tag that is too short and writes 128 bytes there: the end of the file would be overwritten and lengthened
+    with open(path, "rb") as file:
+        file.seek(max(file.seek(0, os.SEEK_END) - 131, 0))
+        end = file.read()
+    at = end.find(b"TAG")
+    if at == -1 or at == len(end) - 128:
+        return False
+    return not (b"APETAGEX" in end and end.index(b"APETAGEX") + b"APETAGEX".index(b"TAG") == at)
+
+
+def _put_back_id3v1(path, tag):
+    """Writes these 128 bytes over the ID3v1 tag a save left at the end of the file."""
+    with open(path, "r+b") as file:
+        file.seek(-128, os.SEEK_END)
+        if file.read(3) != b"TAG":
+            raise ValueError("no ID3v1 tag at its end after the save: the one it had is not put back")
+        file.seek(-128, os.SEEK_END)
+        file.write(tag)
+
+
+def read_genres(path, wanted):
+    """The genres of a file, as the list mutagen gives, and those of wanted that its format can hold. Raises Skipped for a file to leave alone."""
+    audio, kind = _open(path)
+    held = list(wanted)
+    if kind == "id3":
+        from mutagen.id3 import TCON
+
+        held = [genre for genre in wanted if TCON(encoding=3, text=[genre]).genres == [genre]]
+    if audio.tags is None:
+        return [], held
+    if kind == "id3":
+        frame = audio.tags.get("TCON")
+        if frame is None:
+            return [], held
+        genres = frame.genres
+        # genres drops the empty values: when it does nothing else to the frame's, they are taken as they are, so that an empty one stays
+        if genres == [value for value in frame.text if value]:
+            genres = frame.text
+        return list(genres), held
+    return list(audio.tags.get("genre" if kind == "vorbis" else "\xa9gen", [])), held
+
+
+def write_genres(path, genres):
+    """Writes the genres of a file, each a value of its own, and nothing else of it."""
+    audio, kind = _open(path)
+    if audio.tags is None:
+        audio.add_tags()
+    if kind == "vorbis":
+        audio.tags["genre"] = list(genres)
+        audio.save()
+    elif kind == "mp4":
+        audio.tags["\xa9gen"] = list(genres)
+        audio.save()
+    else:
+        from mutagen.id3 import TCON, Encoding
+
+        # The version read, and never v2.4 for "anything that is not v2.3" (a new tag is v2.4)
+        version = tuple(audio.tags.version[:2])
+        if version not in ((2, 3), (2, 4)):
+            raise Skipped("its tag is neither ID3v2.3 nor ID3v2.4")
+        frame = audio.tags.get("TCON")
+        if frame is None:
+            audio.tags.add(TCON(encoding=Encoding.UTF8, text=list(genres)))
+        else:
+            frame.text = list(genres)
+            if frame.encoding == Encoding.LATIN1:
+                try:
+                    "".join(genres).encode("latin-1")
+                except UnicodeEncodeError:
+                    frame.encoding = Encoding.UTF8
+        # v1=1: no ID3v1 tag is created or removed; mutagen rewrites the one that exists from the ID3v2 frames, hence its bytes put back. v23_sep=None: the values of a v2.3 tag are separated by a null, not joined by "/"
+        v1 = _id3v1(path)
+        audio.save(v1=1, v2_version=version[1], v23_sep=None)
+        if v1 is not None:
+            _put_back_id3v1(path, v1)
+
+
+# Lidarr
+
+
+class LidarrError(Exception):
+    """Lidarr cannot be reached, or its answer is not the expected one."""
+
+
+class NotFound(LidarrError):
+    pass
+
+
+class Lidarr:
+    def __init__(self, config_path, url):
+        try:
+            root = xml.etree.ElementTree.parse(config_path).getroot()
+        except (OSError, xml.etree.ElementTree.ParseError) as error:
+            raise LidarrError(f"cannot read {config_path}: {error}")
+        self.key = (root.findtext("ApiKey") or "").strip()
+        if not self.key:
+            raise LidarrError(f"no ApiKey in {config_path}")
+        if url:
+            self.base = url.rstrip("/")
+        else:
+            port = (root.findtext("Port") or "").strip()
+            if not port.isdigit():
+                raise LidarrError(f"no Port in {config_path}")
+            url_base = (root.findtext("UrlBase") or "").strip().strip("/")
+            self.base = f"http://localhost:{port}" + (f"/{url_base}" if url_base else "")
+        # No proxy, whatever the environment says: Lidarr is in the same container
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def get(self, path):
+        request = urllib.request.Request(f"{self.base}/api/v1/{path}", headers={"X-Api-Key": self.key})
+        try:
+            with self.opener.open(request, timeout=TIMEOUT) as answer:
+                body = answer.read()
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                raise NotFound(f"{path}: HTTP 404")
+            raise LidarrError(f"{path}: HTTP {error.code}")
+        except (OSError, http.client.HTTPException) as error:
+            raise LidarrError(f"{path} at {self.base}: {error}")
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise LidarrError(f"{path}: not JSON")
+
+    def get_list(self, path, fields):
+        """A list of objects that each have these fields with these types, or LidarrError."""
+        answer = self.get(path)
+        if not isinstance(answer, list):
+            raise LidarrError(f"{path}: not a list")
+        for item in answer:
+            if not isinstance(item, dict):
+                raise LidarrError(f"{path}: an item is not an object")
+            for name, kind in fields.items():
+                if not _is(item.get(name), kind):
+                    raise LidarrError(f"{path}: '{name}' is missing or not the expected type")
+        return answer
+
+    def labels_by_artist(self):
+        """{artistId: the set of its "genre-..." labels}, for the artists that have one."""
+        labels = {}
+        for tag in self.get_list("tag/detail", {"id": int, "label": str, "artistIds": list}):
+            if not all(_is(artist, int) for artist in tag["artistIds"]):
+                raise LidarrError("tag/detail: 'artistIds' is not a list of numbers")
+            if tag["label"].startswith(PREFIX):
+                for artist in tag["artistIds"]:
+                    labels.setdefault(artist, set()).add(tag["label"])
+        return labels
+
+    def history_since(self, date):
+        path = "history/since?" + urllib.parse.urlencode({"date": date.strftime(DATE_FORMAT)})
+        return self.get_list(path, {"id": int, "date": str, "eventType": str, "artistId": int, "albumId": int})
+
+    def track_files(self, name, identifier):
+        return self.get_list(f"trackfile?{name}={identifier}", {"path": str, "albumId": int})
+
+
+def _is(value, kind):
+    # A boolean is not a number here, though it is one for Python
+    return isinstance(value, kind) and not (kind is int and isinstance(value, bool))
+
+
+# The state
+
+
+class StateError(Exception):
+    pass
+
+
+def load_state(path):
+    """The state, None when there is none yet. Raises StateError for a file that is not a state: never guess one."""
+    try:
+        with open(path, encoding="utf-8") as file:
+            state = json.load(file)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        raise StateError(str(error))
+
+    def album(value):
+        return isinstance(value, dict) and _is(value.get("artistId"), int) and _is(value.get("albumId"), int)
+
+    try:
+        history = state["history"]
+        parse_date(history["since"])
+        writing = state["writing"]
+        right = (
+            state["version"] == 1
+            and _is(history["last_id"], int)
+            and isinstance(state["artists"], dict)
+            and all(
+                artist.isascii() and artist.isdigit() and isinstance(labels, list) and all(isinstance(label, str) for label in labels)
+                for artist, labels in state["artists"].items()
+            )
+            and isinstance(state["retry_albums"], list)
+            and all(album(value) for value in state["retry_albums"])
+            and (writing is None or (album(writing) and isinstance(writing.get("path"), str)))
+        )
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise StateError(f"not the expected state ({type(error).__name__}: {error})")
+    if not right:
+        raise StateError("not the expected state")
+    return state
+
+
+def save_state(path, state):
+    temporary = f"{path}.tmp"
+    with open(temporary, "w", encoding="utf-8") as file:
+        json.dump(state, file)
+        file.write("\n")
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(temporary, path)
+
+
+def parse_date(text):
+    return datetime.datetime.strptime(text, DATE_FORMAT).replace(tzinfo=datetime.timezone.utc)
+
+
+# The pass
+
+
+class Settings:
+    def __init__(self, environment):
+        def required(name, what):
+            value = environment.get(name, "")
+            if not value:
+                raise ValueError(f"{name} is required: {what}")
+            return value
+
+        self.navidrome_url = required("NAVIDROME_URL", "URL of Navidrome, such as http://navidrome:4533").rstrip("/")
+        self.navidrome_user = required("NAVIDROME_USER", "Navidrome account that asks for the scan (an admin one)")
+        self.navidrome_password = required("NAVIDROME_PASSWORD", "password of that account")
+        self.lidarr_config = environment.get("LIDARR_CONFIG") or "/config/config.xml"
+        # Empty: built from config.xml (http://localhost:<Port><UrlBase>)
+        self.lidarr_url = environment.get("LIDARR_URL", "")
+        self.music_dir = environment.get("MUSIC_DIR") or "/music"
+        self.state_file = environment.get("STATE_FILE") or "/config/genre-tags.json"
+        self.interval = float(environment.get("INTERVAL") or 300)
+        # A file modified more recently may still be written by Lidarr
+        self.settle_seconds = float(environment.get("SETTLE_SECONDS") or 60)
+        # In loop mode, before the first pass: the service starts with the container, before Lidarr answers
+        self.startup_wait = float(environment.get("STARTUP_WAIT") or 60)
+
+
+class StateNotWritten(Exception):
+    pass
+
+
+class GenreTags:
+    def __init__(self, settings):
+        self.settings = settings
+        self.stop = threading.Event()
+        # Kept in memory only, to log a thing when it changes and not at every pass: after a restart each is logged once more
+        self.trouble = None  # what kept the previous pass from doing anything
+        self.failures = {}  # what failed in the previous pass, and how
+        self.skipped = set()  # the files already logged as skipped
+        self.unheld = set()  # the genres logged in this pass as ones an MP3 cannot hold
+
+    def run_pass(self):
+        settings = self.settings
+        self.unheld = set()
+        started = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        try:
+            state = load_state(settings.state_file)
+        except StateError as error:
+            self.in_trouble(f"cannot read {settings.state_file} as the state of the previous passes, nothing done: {error}")
+            return
+        first = state is None
+        try:
+            lidarr = Lidarr(settings.lidarr_config, settings.lidarr_url)
+            labels = lidarr.labels_by_artist()
+            mark = started if first else parse_date(state["history"]["since"])
+            records = lidarr.history_since(mark - HISTORY_OVERLAP)
+        except LidarrError as error:
+            self.in_trouble(f"Lidarr unreachable or unexpected, nothing done: {error}")
+            return
+        if self.trouble is not None:
+            log("Lidarr answers and the state is read again: the passes resume")
+            self.trouble = None
+
+        # From here the state may be written
+        highest = max((record["id"] for record in records), default=0)
+        if first:
+            # No record is handled: what was imported before is reached only through its artist's tags
+            state = {"version": 1, "history": {"since": started.strftime(DATE_FORMAT), "last_id": highest}, "artists": {}, "retry_albums": [], "writing": None}
+            records = []
+        last_id = state["history"]["last_id"]
+        genres = {artist: artist_genres(artist_labels) for artist, artist_labels in labels.items()}
+        counts = {"artists": 0, "albums": 0, "written": 0, "failed": 0, "waiting": 0, "skipped": 0}
+        failures = {}
+
+        albums = [(album["artistId"], album["albumId"]) for album in state["retry_albums"]]
+        writing = state["writing"]
+        if writing is not None:
+            log(f"{writing['path']} may be damaged: a pass was stopped while writing it. Its album is tried again")
+            albums.append((writing["artistId"], writing["albumId"]))
+            state["writing"] = None
+        for record in records:
+            if record["id"] > last_id and record["eventType"] in HISTORY_EVENTS:
+                albums.append((record["artistId"], record["albumId"]))
+        albums = list(dict.fromkeys(albums))
+        retry = []
+
+        try:
+            # Artist-wide: the artists whose set of labels is not the one last applied
+            completed = {}  # artist handled in this pass: True when all its files are done
+            for artist in sorted(set(labels) | {int(identifier) for identifier in state["artists"]}):
+                if self.stop.is_set():
+                    break
+                current = sorted(labels.get(artist, ()))
+                if current == sorted(state["artists"].get(str(artist), [])):
+                    continue
+                if genres.get(artist):
+                    counts["artists"] += 1
+                    completed[artist] = self.handle(state, lidarr, "artistId", artist, artist, genres[artist], counts, failures)
+                    if not completed[artist]:
+                        continue
+                if current:
+                    state["artists"][str(artist)] = current
+                else:
+                    state["artists"].pop(str(artist), None)
+
+            # Albums: the ones imported or retagged, and the ones to try again
+            for position, (artist, album) in enumerate(albums):
+                if self.stop.is_set():
+                    retry.extend(albums[position:])
+                    break
+                if not genres.get(artist) or completed.get(artist):
+                    continue
+                if artist in completed:
+                    # Its files were just asked and not all done: the album is kept, the artist's set may be the recorded one again at the next pass
+                    retry.append((artist, album))
+                    continue
+                counts["albums"] += 1
+                try:
+                    if not self.handle(state, lidarr, "albumId", album, artist, genres[artist], counts, failures):
+                        retry.append((artist, album))
+                except NotFound:
+                    pass  # an album Lidarr no longer knows is dropped
+        except StateNotWritten as error:
+            log(f"cannot write {settings.state_file}, the pass ends there: {error}")
+            self.failures = failures
+            if counts["written"]:
+                self.request_scan()
+            return
+
+        stopped = self.stop.is_set()
+        self.failures = failures
+        if counts["written"] or counts["failed"] or counts["waiting"] or counts["skipped"]:
+            log(
+                f"{counts['artists']} artist(s), {counts['albums']} album(s): {counts['written']} file(s) written, {counts['failed']} failed, {counts['waiting']} waiting"
+                + (f", {counts['skipped']} skipped" if counts["skipped"] else "")
+                + (" (stopped before the end)" if stopped else "")
+            )
+        if counts["written"]:
+            self.request_scan()
+        state["retry_albums"] = [{"artistId": artist, "albumId": album} for artist, album in dict.fromkeys(retry)]
+        if not stopped:
+            state["history"] = {"since": started.strftime(DATE_FORMAT), "last_id": max(last_id, highest)}
+        try:
+            save_state(settings.state_file, state)
+        except OSError as error:
+            log(f"cannot write {settings.state_file}: {error}")
+
+    def in_trouble(self, message):
+        if message != self.trouble:
+            log(message)
+        self.trouble = message
+
+    def fail(self, failures, what, error):
+        """Logs a failure, unless the previous pass logged the same for the same thing."""
+        message = f"{type(error).__name__}: {error}" if not isinstance(error, LidarrError) else str(error)
+        failures[what] = message
+        if self.failures.get(what) != message:
+            log(f"{what}: failed, tried again at the next pass: {message}")
+
+    def handle(self, state, lidarr, name, identifier, artist, genres, counts, failures):
+        """Applies the genres to every file of an artist or of an album. True when all of them are done: none failed, none waits, and no stop came."""
+        try:
+            files = lidarr.track_files(name, identifier)
+        except NotFound:
+            if name == "albumId":
+                raise
+            self.fail(failures, f"artist {identifier}", LidarrError("Lidarr does not know it (HTTP 404)"))
+            return False
+        except LidarrError as error:
+            self.fail(failures, f"{'artist' if name == 'artistId' else 'album'} {identifier}", error)
+            return False
+        done = True
+        for file in files:
+            if self.stop.is_set():
+                return False
+            path = file["path"]
+            try:
+                outcome = self.handle_file(state, path, genres, artist, file["albumId"])
+            except Skipped as reason:
+                outcome = "skipped"
+                if path not in self.skipped:
+                    self.skipped.add(path)
+                    log(f"{path}: skipped, {reason}")
+            except StateNotWritten:
+                raise
+            except Exception as error:
+                outcome = "failed"
+                self.fail(failures, path, error)
+            if outcome is not None:
+                counts[outcome] += 1
+            if outcome in ("failed", "waiting"):
+                done = False
+        return done
+
+    def handle_file(self, state, path, genres, artist, album):
+        settings = self.settings
+        root = os.path.realpath(settings.music_dir)
+        if not os.path.isabs(path) or os.path.commonpath([os.path.realpath(path), root]) != root:
+            raise ValueError(f"not under {settings.music_dir}")
+        if -settings.settle_seconds < time.time() - os.stat(path).st_mtime < settings.settle_seconds:
+            return "waiting"
+        current, held = read_genres(path, genres)
+        for genre in genres:
+            if genre not in held and genre not in self.unheld:
+                self.unheld.add(genre)
+                log(f"{genre}: an MP3 genre frame cannot hold this genre, it is not written to MP3 files")
+        wanted = merge(current, held)
+        if wanted == current:
+            return None
+        # Recorded before the write, cleared after it: a pass killed in between is seen by the next one
+        state["writing"] = {"path": path, "artistId": artist, "albumId": album}
+        self.save(state)
+        try:
+            write_genres(path, wanted)
+        finally:
+            state["writing"] = None
+            self.save(state)
+        return "written"
+
+    def save(self, state):
+        try:
+            save_state(self.settings.state_file, state)
+        except OSError as error:
+            raise StateNotWritten(str(error))
+
+    def request_scan(self):
+        """Asks Navidrome for a scan (startScan of the Subsonic API). The password is not sent: a token made of its md5 with a random salt is."""
+        settings = self.settings
+        salt = os.urandom(8).hex()
+        token = hashlib.md5((settings.navidrome_password + salt).encode()).hexdigest()
+        query = urllib.parse.urlencode({"u": settings.navidrome_user, "t": token, "s": salt, "v": "1.16.1", "c": "genre-tags", "f": "json"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(f"{settings.navidrome_url}/rest/startScan?{query}", timeout=TIMEOUT) as answer:
+                body = answer.read()
+            status = json.loads(body)["subsonic-response"]["status"]
+            if status != "ok":
+                raise ValueError(f"status {status}: {body[:300]!r}")
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as error:
+            # str() of an HTTPError or URLError holds the code or the reason, never the URL and its token
+            log(f"could not ask Navidrome for a scan (its own next scan will catch up): {type(error).__name__}: {error}")
+
+    def loop(self):
+        settings = self.settings
+        if self.stop.wait(settings.startup_wait):
+            return
+        while True:
+            try:
+                self.run_pass()
+            except Exception as error:
+                log(f"the pass ended on an error: {type(error).__name__}: {error}")
+            if self.stop.wait(settings.interval):
+                return
+
+
+def main(arguments):
+    mode = arguments[0] if arguments else "loop"
+    if len(arguments) > 1 or mode not in ("loop", "once"):
+        print(f"Usage: {sys.argv[0]} [loop|once]", file=sys.stderr)
+        return 2
+    try:
+        settings = Settings(os.environ)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
+    passes = GenreTags(settings)
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: passes.stop.set())
+    if mode == "once":
+        passes.run_pass()
+    else:
+        passes.loop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -79,10 +79,10 @@ check_backup() {
   fi
 }
 
-# A directory named like an excluded one is kept when it is not at the root of the volume
-volume lidarr config lidarr.db config.xml plugins/TypNull/plugin.dll plugins/TypNull/logs/kept.txt \
+# A directory named like an excluded one is kept when it is not at the root of the volume; so is the state of Lidarr's genre pass
+volume lidarr config lidarr.db config.xml genre-tags.json plugins/TypNull/plugin.dll plugins/TypNull/logs/kept.txt \
   MediaCover/297/poster.jpg MediaCover/Albums/12/cover.jpg Backups/scheduled/lidarr_backup.zip logs/lidarr.txt
-check_backup lidarr config lidarr.db config.xml plugins/TypNull/plugin.dll plugins/TypNull/logs/kept.txt \
+check_backup lidarr config lidarr.db config.xml genre-tags.json plugins/TypNull/plugin.dll plugins/TypNull/logs/kept.txt \
   -- MediaCover/297/poster.jpg MediaCover/Albums/12/cover.jpg Backups/scheduled/lidarr_backup.zip logs/lidarr.txt
 
 volume jellyfin config config/system.xml data/jellyfin.db data/subtitles/a.srt data/metadata/kept.txt \

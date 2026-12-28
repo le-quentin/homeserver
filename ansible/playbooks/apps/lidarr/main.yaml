@@ -16,6 +16,101 @@
           - MediaCover # artist and album images, downloaded again by Lidarr when it refreshes the artists
           - Backups # Lidarr's own zipped backups of what is already backed up here
           - logs
+    # The files of the genre pass are mounted one by one into the container, which reads them when it
+    # starts, and the container runs the image built below: a change of any of them recreates it. Not by
+    # a handler: one notified in pre_tasks runs before the role, when compose.yml does not exist yet on a
+    # first deployment.
+    homelab_app_force_recreate: >-
+      {{ lidarr_genre_script_file is changed or lidarr_genre_service_file is changed
+         or lidarr_genre_env_file is changed or lidarr_image_dockerfile is changed
+         or lidarr_image_build is changed }}
   pre_tasks:
     - name: Servarr stack setup
       ansible.builtin.include_tasks: "{{ playbooks_root }}/tasks/servarr-setup.yaml"
+    - name: Check the Navidrome account the genre pass asks its scans with is set
+      ansible.builtin.assert:
+        that:
+          - beets_navidrome_user is defined and beets_navidrome_user | length > 0 and beets_navidrome_user != 'TODO'
+          - beets_navidrome_password is defined and beets_navidrome_password | length > 0 and beets_navidrome_password != 'TODO'
+          # Each is written between single quotes in genre-tags.env, so that compose reads it as it is
+          # nor a backslash or a line break, which compose would not read as they are either
+          - >-
+            (beets_navidrome_user ~ beets_navidrome_password) is not search("['\\\\\n]")
+        fail_msg: >-
+          The genre pass asks Navidrome for its scans with the account of the singles import: create it
+          (see playbooks/apps/beets/README.md) and put beets_navidrome_user and beets_navidrome_password in
+          group_vars/servarr/secrets.yaml. Neither may hold a single quote, a backslash or a line break.
+        quiet: true
+    # As the role does it, which comes after: the files below need the folder first
+    - name: Ensure app config dir exists
+      become: true
+      ansible.builtin.file:
+        path: "{{ homelab_app_target_root_dir }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ homelab_app_admin_group }}"
+        mode: "{{ homelab_app_dir_mode }}"
+      changed_when: false # as in the role: reported at every run otherwise
+    - name: Copy the script of the genre pass
+      become: true
+      ansible.builtin.copy:
+        src: ./genre-tags.py
+        dest: "{{ homelab_app_target_root_dir }}/genre-tags.py"
+        group: "{{ homelab_app_admin_group }}"
+        mode: "{{ homelab_app_file_mode }}"
+      register: lidarr_genre_script_file
+    # Owned by root and executable, not writable by others: the image warns about a custom service that is not
+    - name: Copy the service that runs the genre pass
+      become: true
+      ansible.builtin.copy:
+        src: ./genre-tags.service
+        dest: "{{ homelab_app_target_root_dir }}/genre-tags.service"
+        owner: root
+        group: root
+        mode: "0755"
+      register: lidarr_genre_service_file
+    - name: Render Navidrome's URL and the credentials of the genre pass (secret)
+      become: true
+      ansible.builtin.template:
+        src: ./genre-tags.env.j2
+        dest: "{{ homelab_app_target_root_dir }}/genre-tags.env"
+        owner: "{{ ansible_user }}"
+        group: "{{ homelab_app_admin_group }}"
+        mode: "0640"
+      diff: false # the file holds the password: a run with --diff would print it
+      register: lidarr_genre_env_file
+    # A folder of its own: the build sends its whole folder to docker, and genre-tags.env must not be in it
+    - name: Ensure the build dir of Lidarr's image exists
+      become: true
+      ansible.builtin.file:
+        path: "{{ homelab_app_target_root_dir }}/image"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ homelab_app_admin_group }}"
+        mode: "{{ homelab_app_dir_mode }}"
+    - name: Copy the Dockerfile of Lidarr's image
+      become: true
+      ansible.builtin.copy:
+        src: ./Dockerfile
+        dest: "{{ homelab_app_target_root_dir }}/image/Dockerfile"
+        owner: "{{ ansible_user }}"
+        group: "{{ homelab_app_admin_group }}"
+        mode: "{{ homelab_app_file_mode }}"
+      register: lidarr_image_dockerfile
+    # The official image plus py3-mutagen, kept in the host's image store and pushed nowhere. Built here,
+    # before the role: a build that fails stops the play before Lidarr's container is touched. Its tag is
+    # the version of the Dockerfile's FROM line, which the image line of compose.yml.j2 names too
+    # (test/check_lidarr_genre_tags.py fails when the two differ).
+    - name: Build Lidarr's image (the official one plus mutagen, for the genre pass)
+      become: true
+      community.docker.docker_image:
+        name: homelab-lidarr
+        tag: >-
+          {{ lookup('ansible.builtin.file', './Dockerfile') | regex_search('^FROM +[^\s:]+:(\S+)', '\1', multiline=True) | first }}
+        source: build
+        build:
+          path: "{{ homelab_app_target_root_dir }}/image"
+        force_source: true
+      register: lidarr_image_build
+      # In check mode before the first deployment the build folder does not exist yet, and the module fails on it before it looks at the mode: the dry run goes on
+      ignore_errors: "{{ ansible_check_mode }}"

@@ -1,7 +1,8 @@
 ---
 services:
   lidarr:
-    image: lscr.io/linuxserver/lidarr:3.1.6.5079-ls54
+    # The official image (lscr.io/linuxserver/lidarr, the FROM line of the Dockerfile) plus py3-mutagen, built on the host by the playbook: the same version in both places
+    image: homelab-lidarr:3.1.6.5079-ls54
     container_name: lidarr
     networks:
       - servarr
@@ -9,11 +10,19 @@ services:
       - PUID=1000
       - PGID=1000
       - TZ=Europe/Paris
+    # Navidrome's URL and the account the genre pass asks its scans with (see genre-tags.py)
+    env_file: ./genre-tags.env
+    # At a stop the genre pass finishes the file it is writing, then exits: with docker's default 10 seconds it would be killed in the middle of a large file, which is what damages one
+    stop_grace_period: 2m
     volumes:
       - lidarr-config:/config
       - /mnt/media/downloads:/downloads #optional
       # - /mnt/media/soulseek-downloads:/soulseek-downloads #optional
       - /mnt/media/Musique/Albums:/music
+      # The genre pass: writes to the files of an artist, as genres, its Lidarr tags that start with genre-
+      - ./genre-tags.py:/genre-tags/genre-tags.py:ro
+      # A custom service of the linuxserver image: runs the genre pass in a loop, restarted if it exits
+      - ./genre-tags.service:/custom-services.d/genre-tags:ro
 volumes:
   lidarr-config:
     external: true

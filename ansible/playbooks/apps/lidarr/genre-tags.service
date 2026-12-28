@@ -1,0 +1,7 @@
+#!/usr/bin/with-contenv sh
+# An image with no python (the previous one, put back by "The way back" of the README) has no genre pass: say it once and stay up, so that the image does not restart this service in a loop.
+if ! command -v python3 > /dev/null 2>&1; then
+  echo "genre-tags: no python3 in this image, the genre pass does not run"
+  exec sleep infinity
+fi
+exec s6-setuidgid abc python3 /genre-tags/genre-tags.py loop
