@@ -316,11 +316,15 @@ REFERENCES = {"CR": "Cover", "RX": "Remix"}
 
 
 def fake_names(piece, kind):
-    """What genre_names gives, without mutagen: a number alone in every kind; in an MP3 also the (n) prefixes and the CR and RX references. None for a number not known."""
+    """What genre_names gives, without mutagen: a number alone in every kind; in an MP3 also the (n) prefixes, the CR and RX references and a doubled opening bracket, read as one. None for a number not known. A piece with a line break is given to genre_names itself, which answers before it needs mutagen."""
     if piece.isdigit():
         return [NUMBERS[int(piece)]] if int(piece) in NUMBERS else None
     if kind != "id3":
         return [piece]
+    if "\n" in piece:
+        return real_genre_names(piece, kind)
+    if piece.startswith("(("):
+        return [piece[1:]]
     if piece in REFERENCES:
         return [REFERENCES[piece]]
     prefixes, rest = re.fullmatch(r"((?:\((?:[0-9]+|RX|CR)\))*)(.*)", piece).groups()
@@ -347,6 +351,7 @@ def fake_write(path, genres):
 
 genre_tags.read_genres = fake_read
 genre_tags.write_genres = fake_write
+real_genre_names = genre_tags.genre_names
 genre_tags.genre_names = fake_names
 WORK = tempfile.mkdtemp()
 
@@ -403,6 +408,27 @@ try:
         ("id3", ["(300)Foo"], ["(300)Foo"]), ("vorbis", ["Hip Hop/Rap, Soul"], ["Hip Hop/Rap, Soul"]), ("vorbis", [], []), ("vorbis", [" ; "], []),
     ]:
         expect_equal(genre_tags.clean(values, kind), result, f"{values} in a file of kind {kind}")
+
+    case = Case("a notation that gives another at each reading is read to its end in one go; a piece that does not settle, or holds a line break, is kept whole")
+    for values, result, kept in [
+        (["(17)80"], ["Rock", "Folk"], []), (["(17)CR"], ["Rock", "Cover"], []), (["((17)"], ["Rock"], []), (["(17)(CR)RX"], ["Rock", "Cover", "Remix"], []),
+        (["((((((((a)"], ["((((((((a)"], ["((((((((a)"]), (["Jazz;((((((((a)"], ["Jazz", "((((((((a)"], ["((((((((a)"]), (["(17)250"], ["(17)250"], ["(17)250"]),
+        (["Rock\nPop"], ["Rock\nPop"], ["Rock\nPop"]), (["(17)\nPop;Jazz"], ["(17)\nPop", "Jazz"], ["(17)\nPop"]),
+    ]:
+        unknown = []
+        expect_equal(genre_tags.clean(values, "id3", unknown), result, f"{values!r} in an MP3")
+        expect_equal(unknown, kept, f"the pieces of {values!r} kept whole")
+        expect_equal(genre_tags.clean(result, "id3"), result, f"{result!r} in an MP3, once clean")
+
+    case = Case("a piece kept whole is logged on one line with its reason, and its file is not written for it")
+    case.first_pass()
+    paths = [case.file(2, 20, "1.mp3", ["Rock\nPop"]), case.file(2, 20, "2.mp3", ["((((((((a)"])]
+    case.record(1, "trackFileImported", 2, 20)
+    log = case.run()
+    case.expect_written()
+    case.expect_logged(f"{paths[0]}: 'Rock\\nPop' holds a line break, it is kept as it is")
+    case.expect_logged(f"{paths[1]}: '((((((((a)' is read by mutagen as another genre at each reading, it is kept as it is")
+    expect_equal(len(log.splitlines()), 2, "the lines of the log")
 
     case = Case("the first pass sets the mark and handles no record")
     case.tag("genre-_ost", 1)

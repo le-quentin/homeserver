@@ -3,7 +3,7 @@
 #
 # Why: Lidarr's tags are internal labels, never written to files, and Navidrome reads genres from the files only. A genre declared on an artist in Lidarr (a tag) had to be written again by hand in Picard. And Lidarr writes several genres as one value joined by ";", sometimes with ID3v1 genre numbers: Navidrome splits a value at ";" only when the field has no other value, and shows a number as a genre. Every 5 minutes, a pass asks Lidarr which artists carry "genre-..." tags and what was imported or retagged since the previous pass, and writes the genre field of the files concerned, nothing else of them:
 # - the rule, from a tag's label to a genre, is mechanical: no genre is known here. The prefix "genre-" is removed, the rest is cut at each "-", an empty word is dropped, a word that starts with "_" loses it and is written in capitals, any other word gets a capital first letter: "genre-_uk-garage" gives "UK Garage". Lidarr stores a label in lower case, hence the "_". The genres of an artist follow the alphabetical order of its labels.
-# - the form of the genres of a file is put right first, in every format: each value of its genre field is cut at every ";", each piece trimmed, an empty piece dropped, a piece that is a genre number replaced by the name mutagen has for it (no table here), and of the genres equal whatever the case the first is kept, at its place, with its spelling. "/" and "," are never cut: "Hip Hop/Rap" is one genre. In an MP3 a piece is read as mutagen reads an ID3 genre frame that holds it ("17" and "(17)" are "Rock", "(137)(9)Speed Metal" gives three genres, "CR" is "Cover", "RX" is "Remix"); in the other formats only a piece made of digits is a number ("(Live)" and "CR" stay). A piece whose number mutagen does not know is kept whole, as it is, and logged once a pass.
+# - the form of the genres of a file is put right first, in every format: each value of its genre field is cut at every ";", each piece trimmed, an empty piece dropped, a piece that is a genre number replaced by the name mutagen has for it (no table here), and of the genres equal whatever the case the first is kept, at its place, with its spelling. "/" and "," are never cut: "Hip Hop/Rap" is one genre. In an MP3 a piece is read as mutagen reads an ID3 genre frame that holds it ("17" and "(17)" are "Rock", "(137)(9)Speed Metal" gives three genres, "CR" is "Cover", "RX" is "Remix"); in the other formats only a piece made of digits is a number ("(Live)" and "CR" stay). A name mutagen gives is read again until it gives itself ("(17)80" is "Rock" and "Folk"), so that what is written is not changed by the next handling. A piece is kept whole, as it is, and logged once a pass, when one of its numbers is not known to mutagen, when its names do not settle within a few readings, or when it holds a line break in an MP3, where mutagen's reading would stop.
 # - a genre of the artist is added, never removed: it goes at the end of the genres the file has, except when the file already has it whatever the case: the first such value takes the tag's spelling, at its place, and the others go. A file that is already right is not written.
 # - a genre of an artist that the form rule would not leave as it is in a file's format is not written to the files of that format, which is logged once a pass: it would be turned into another genre at the next handling, and added again. In an MP3: "80", "CR", "RX"; in the other formats: a number mutagen knows ("80"). The artist's other genres are written.
 # - Lidarr is asked first (GET tag/detail, GET history/since, with the API key of /config/config.xml). When it cannot be reached or answers anything unexpected, the pass does nothing at all and the state is not touched.
@@ -15,7 +15,7 @@
 # - a file that fails is logged, does not stop the others, and keeps its artist out of the state or its album in the list to try again. The file being written is recorded in the state before the write and cleared after it: a pass that finds one says that this file may be damaged (mutagen writes in place) and tries its album again.
 # - a stop (TERM, INT) is noticed between two files: the pass ends there, the mark in the history does not move, and what was finished is kept.
 # - when at least one file was written, Navidrome is asked for a scan (startScan of the Subsonic API, with a salted token, never the password). A failed request changes nothing else.
-# The library is never walked. The log goes to stderr: one line for a pass that wrote, failed, skipped or left files waiting, one line a failed file when it is not the failure the previous pass logged for it, one line a genre of an artist that a format cannot hold and a genre number mutagen does not know, nothing for a pass with nothing to do.
+# The library is never walked. The log goes to stderr: one line for a pass that wrote, failed, skipped or left files waiting, one line a failed file when it is not the failure the previous pass logged for it, one line a genre of an artist that a format cannot hold and a piece of a genre kept whole, nothing for a pass with nothing to do.
 #
 # Usage: genre-tags.py [loop|once]. Config through the environment, see Settings below.
 # Python 3.11 and later, the standard library only; mutagen is imported by read_genres, write_genres, genre_names and what they call alone, so that the rest loads without it.
@@ -40,6 +40,8 @@ HISTORY_EVENTS = ("trackFileImported", "trackFileRetagged")
 HISTORY_OVERLAP = datetime.timedelta(minutes=10)
 DATE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 TIMEOUT = 30
+# The times the names a piece of a genre gives are read again before the piece is taken as one that never settles
+NAMING_ROUNDS = 5
 
 
 def log(message):
@@ -85,22 +87,37 @@ def merge(genres, wanted):
     return result
 
 
+def settled_names(piece, kind):
+    """The names of a piece, each read again until it gives itself: what is written is not changed by the next handling. None when a name is not one genre_names can give, or when the names do not settle."""
+    names = [piece]
+    for _ in range(NAMING_ROUNDS):
+        again = []
+        for name in names:
+            given = genre_names(name, kind)
+            if given is None:
+                return None
+            again.extend(part.strip() for part in given if part.strip())
+        if again == names:
+            return names
+        names = again
+    return None
+
+
 def clean(values, kind, unknown=None):
-    """The genres that the values of a file's genre field give, in a file of this kind: each value cut at every ";", a piece trimmed, an empty one dropped, a piece replaced by its names, and of the names equal whatever the case the first kept. A piece mutagen does not know the number of is kept as it is, and added to unknown when given."""
+    """The genres that the values of a file's genre field give, in a file of this kind: each value cut at every ";", a piece trimmed, an empty one dropped, a piece replaced by its names, and of the names equal whatever the case the first kept. A piece that cannot be named to its end is kept as it is, and added to unknown when given."""
     genres = []
     for value in values:
         for piece in value.split(";"):
             piece = piece.strip()
             if not piece:
                 continue
-            names = genre_names(piece, kind)
+            names = settled_names(piece, kind)
             if names is None:
                 names = [piece]
                 if unknown is not None:
                     unknown.append(piece)
             for name in names:
-                name = name.strip()
-                if name and name.casefold() not in [known.casefold() for known in genres]:
+                if name.casefold() not in [known.casefold() for known in genres]:
                     genres.append(name)
     return genres
 
@@ -194,12 +211,15 @@ def read_genres(path):
 
 
 def genre_names(piece, kind):
-    """The names a piece of a genre value gives in a file of this kind, None when it holds a number mutagen does not know."""
-    from mutagen.id3 import TCON
-
+    """The names a piece of a genre value gives in a file of this kind, None when it holds a number mutagen does not know or, in an MP3, a line break."""
     # The (n) prefix and the CR and RX references are notations of ID3: elsewhere only a piece made of digits is a number
     if kind != "id3" and not (piece.isascii() and piece.isdigit()):
         return [piece]
+    # mutagen's reading of an ID3 genre stops at a line break: what follows it would be lost
+    if "\n" in piece:
+        return None
+    from mutagen.id3 import TCON
+
     try:
         names = TCON(encoding=3, text=[piece]).genres
     except ValueError:
@@ -596,7 +616,14 @@ class GenreTags:
         for piece in unknown:
             if piece not in self.unknown:
                 self.unknown.add(piece)
-                log(f"{path}: '{piece}' holds a genre number mutagen does not know, it is kept as it is")
+                if "\n" in piece:
+                    reason = "holds a line break"
+                elif genre_names(piece, kind) is None:
+                    reason = "holds a genre number mutagen does not know"
+                else:
+                    reason = "is read by mutagen as another genre at each reading"
+                # repr: a line break in the piece stays on the line
+                log(f"{path}: {piece!r} {reason}, it is kept as it is")
         # The genres of the artist that this format holds: those the form rule leaves as they are
         held = []
         for genre in genres:

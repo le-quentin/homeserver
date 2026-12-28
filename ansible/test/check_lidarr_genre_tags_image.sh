@@ -22,7 +22,9 @@ ODD="music/Other/Album"
 # The files of the form rule: those of an artist with no tag, and those of a tagged one
 FORM="music/Plain/Album"
 FORMTAGGED="music/Tagged/Album"
-mkdir -p "$WORK/config" "$WORK/$ALBUM" "$WORK/$ODD" "$WORK/$FORM" "$WORK/$FORMTAGGED" "$WORK/out"
+# ID3 notations and a line break, apart so that the counts of the table hold
+NOTATION="music/Notation/Album"
+mkdir -p "$WORK/config" "$WORK/$ALBUM" "$WORK/$ODD" "$WORK/$FORM" "$WORK/$FORMTAGGED" "$WORK/$NOTATION" "$WORK/out"
 
 echo "== building the image"
 docker build -q -t "$CHECK_IMAGE" - < "$LIDARR_DIR/Dockerfile" > "$WORK/out/build" 2>&1 \
@@ -175,6 +177,11 @@ audio["\xa9gen"] = ["Glam Rock;Rock"]
 audio.save()
 # The numeric genre atom, for an artist with no genre
 shutil.copy(path, f"{form}/gnre.m4a")
+
+# A notation mutagen reads as another one, and a line break, where its reading of a genre stops
+notation = sys.argv[5]
+mp3s(notation, "double-", ["(17)80"])
+mp3s(notation, "break-", ["Rock\nPop"])
 EOF
 
 # Reads the files straight with mutagen, one "<file><tab><line>" a line: the version of an ID3 tag, every tag (a long value, such as a cover, as its md5), and on lines that start with GENRE what the pass may change
@@ -247,7 +254,7 @@ in_tools "
   $SILENCE $TAGS -c:a libopus -b:a 64k opus.opus &&
   $SILENCE $TAGS wav.wav &&
   $SILENCE $TAGS /$ODD/flac.flac &&
-  python3 /out/make.py /$ALBUM /$ODD /$FORM /$FORMTAGGED
+  python3 /out/make.py /$ALBUM /$ODD /$FORM /$FORMTAGGED /$NOTATION
 " || fail "could not generate the files"
 
 # Usage: audio_md5 <name of the run> [folder, default the album]: the md5 of the decoded audio of each file, by ffmpeg
@@ -577,6 +584,47 @@ stop_lidarr() {
   container_log "$1"
   docker rm -f "$CONTAINER" > /dev/null 2>&1
 }
+
+echo "== ID3 notations and a line break: an import of an artist with no tag"
+{
+  echo '{"tags": [], "history": [{"id": 1, "date": "2026-01-01T00:00:00Z", "eventType": "trackFileImported", "artistId": 5, "albumId": 50}], "trackfiles": ['
+  number=0
+  for file in "$WORK/$NOTATION"/*; do
+    [ "$number" -eq 0 ] || echo ','
+    number=$((number + 1))
+    printf '  {"id": %s, "artistId": 5, "albumId": 50, "path": "/%s/%s"}' "$number" "$NOTATION" "${file##*/}"
+  done
+  echo ']}'
+} > "$WORK/out/notation.json"
+audio_md5 notation-before "$NOTATION"
+dump notation-before "$NOTATION"
+expect_frame notation-before double- "['(17)80']"
+expect_frame notation-before break- "['Rock\nPop']"
+(cd "$WORK/$NOTATION" && md5sum ./*) > "$WORK/out/notation-before.md5"
+form_state
+genre_pass notation1 notation
+audio_md5 notation-after "$NOTATION"
+dump notation-after "$NOTATION"
+(cd "$WORK/$NOTATION" && md5sum ./*) > "$WORK/out/notation-after.md5"
+# Read to its end in one write: no number is left in the file
+expect_frame notation-after double- "['Rock', 'Folk']"
+# Kept whole: the file is not written, what follows the line break is not lost
+expect_frame notation-after break- "['Rock\nPop']"
+[ "$(grep -F break- "$WORK/out/notation-before.md5")" = "$(grep -F break- "$WORK/out/notation-after.md5")" ] || fail "the files with a line break should not be written, byte for byte"
+expect_logged notation1 "'Rock\nPop' holds a line break, it is kept as it is"
+expect_logged notation1 "0 artist(s), 1 album(s): 2 file(s) written, 0 failed, 0 waiting"
+[ "$(wc -l < "$WORK/out/notation1.log")" -eq 2 ] || fail "the pass should log 2 lines: $(tr '\n' ';' < "$WORK/out/notation1.log")"
+others notation-before > "$WORK/out/before.others"
+others notation-after > "$WORK/out/after.others"
+[ -s "$WORK/out/before.others" ] && cmp -s "$WORK/out/before.others" "$WORK/out/after.others" \
+  || fail "nothing but the genres should change (notation): $(diff "$WORK/out/before.others" "$WORK/out/after.others" | cut -c 1-400 | tr '\n' ';')"
+[ -s "$WORK/out/notation-before.audio" ] && cmp -s "$WORK/out/notation-before.audio" "$WORK/out/notation-after.audio" \
+  || fail "the audio should not change (notation): $(diff "$WORK/out/notation-before.audio" "$WORK/out/notation-after.audio" | tr '\n' ';')"
+form_state
+genre_pass notation2 notation
+(cd "$WORK/$NOTATION" && md5sum ./*) > "$WORK/out/notation-again.md5"
+cmp -s "$WORK/out/notation-after.md5" "$WORK/out/notation-again.md5" || fail "a second pass should change none of these files: $(diff "$WORK/out/notation-after.md5" "$WORK/out/notation-again.md5" | tr '\n' ';')"
+[ "$(wc -l < "$WORK/out/notation2.log")" -eq 1 ] || fail "the second pass should log the line break, and nothing else"
 
 echo "== the container, as the deployment starts it: the service, a real Lidarr, a stop"
 if start_lidarr "$CHECK_IMAGE" container; then
