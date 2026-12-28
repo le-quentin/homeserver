@@ -2,7 +2,7 @@
 
 Decided 2026-12-27, with the genre pass of Lidarr (`ansible/playbooks/apps/lidarr/`).
 
-The files of an artist carry, as genres, the artist's Lidarr tags that start with `genre-`. A pass that runs every 5 minutes in Lidarr's container writes the genre field of the files concerned, in place, and asks Navidrome for a scan when it wrote one. Since 2026-12-28 the same pass also puts right the form of the genres of the files it handles (a value cut at `;`, a genre number named). What it does in detail, its state, its checks and how it is operated are in `ansible/playbooks/apps/lidarr/README.md`.
+The files of an artist carry, as genres, the artist's Lidarr tags that start with `genre-`. A pass that runs every 5 minutes in Lidarr's container writes the genre field of the files concerned, in place, and asks Navidrome for a scan when it wrote one. Since 2026-12-28 the same pass also puts right the form of the genres of the files it handles (a value cut at `;`, a genre number named). Since that day too, a catch-up asked by hand puts right the files Lidarr already had. What it does in detail, its state, its checks and how it is operated are in `ansible/playbooks/apps/lidarr/README.md`.
 
 Why: an artist's genre was declared twice, by a tag in Lidarr (`ost`, `soundtrack`) and then by hand in Picard. Lidarr's tags are internal labels, never written to files, and Navidrome reads genres from the files only.
 
@@ -10,7 +10,7 @@ The tag is the only source, and the rule is mechanical:
 
 - Only a tag that starts with `genre-` counts, so that a tag used for something else never becomes a genre.
 - The code knows no genre: a table of spellings was refused. The prefix is removed, each `-` becomes a space, each word gets a capital first letter, and a word that starts with `_` is written wholly in capitals (`genre-_ost` gives `OST`, `genre-hip-hop` gives `Hip Hop`). Why the `_`: Lidarr stores a label in lower case and its UI accepts only letters, digits, `-` and `_`, so the case cannot be written in the tag itself.
-- Everything is done from Lidarr's web UI: no command to run by hand for the routine. Putting or changing a `genre-…` tag on an artist is what makes the pass write the files that artist already has; nothing touches these files until then. An album that Lidarr imports or retags is handled whatever its artist (2026-12-28; until then only a tagged artist's was): the form of its genres is put right, which cannot wait for a tag, since Lidarr writes the `;` at every import and retag.
+- Everything is done from Lidarr's web UI: no command to run by hand for the routine. The catch-up below is not the routine: it is asked once, for the files that were there before the form rule. Putting or changing a `genre-…` tag on an artist is what makes the pass write the files that artist already has; nothing touches these files until then. An album that Lidarr imports or retags is handled whatever its artist (2026-12-28; until then only a tagged artist's was): the form of its genres is put right, which cannot wait for a tag, since Lidarr writes the `;` at every import and retag.
 
 Genres are added, never removed:
 
@@ -20,10 +20,19 @@ Genres are added, never removed:
 A periodic pass, and no Lidarr event:
 
 - A Lidarr Custom Script on "On Release Import" was first chosen, then dropped: Lidarr sends no notification for a Manual Import made with its default "Combine with existing files" (its notification service returns when the import is not a new download, and a manual import sets that from "Replace existing files"), and that is how the albums downloaded with Soulseek are imported. Lidarr's history does record such an import, one line a track.
-- The pass asks Lidarr's API which artists carry `genre-…` tags and what was imported or retagged since its last complete pass. It never walks the library.
+- The pass asks Lidarr's API which artists carry `genre-…` tags and what was imported or retagged since its last complete pass. It never walks the library: the catch-up too asks Lidarr for its artists and their files.
 - Events on top of the pass were weighed and dropped: they would only make the imports of a download client immediate, and bring back a registration through the API, a secret, and two writers on one file.
 - Lidarr's API key is not in the inventory: the pass reads it from `/config/config.xml` in the container, and nothing leaves the container but the scan asked of Navidrome, with the account the singles import already uses.
 - Cost accepted: up to 5 minutes before a tag reaches the files, about 10 for an album just imported or retagged. Every import and every retag now costs a read of all the files of its album, also for an artist with no tag; a file that is already right is not written.
+
+A catch-up for the files already there, asked by hand (2026-12-28):
+
+- The form rule reaches a file only through an import, a retag or a tag of its artist, and about 3 500 of the 10 175 files read that day held a `;` or a number. A command lists what would be written (`genre-tags.py cleanup`, one line a file with its genres before and after), and another asks for the write (`cleanup --write`). By hand and not by the pass: a deployment writes no file by itself, and these files have no backup, so the user reads the list before anything is written.
+- It covers the files Lidarr knows, asked artist by artist through its API, not the folder: "the pass never walks the library" stays true, and what is tried again stays an album Lidarr resolves. A file of `Albums/` that Lidarr does not know stays as it is, to be put right in Picard.
+- The loop writes, and `docker exec` only lists and asks: `cleanup --write` leaves a request file, which the loop takes at its next pass. A process started by `docker exec` is not a service of the image, so a stop of the container (the daily backup, a deployment) would not wait for it during the grace time, which is the cut in the middle of a write that damages a file. With the loop as the only writer, one process writes the files and the state, the grace time covers the catch-up, and a catch-up stopped halfway starts again by itself. Refused: a lock shared by two processes, for that reason.
+- It keeps no record of where it is: stopped, it starts again from the first artist, and a file already right is read and not written. The album of a file that fails or waits goes to the state's list to try again, and the request is removed once the walk reached its last artist: a file that keeps failing must not make the loop read the whole library at every pass.
+- No journal of the genres a file had, and no way back: the list shown before the write is the only trace, kept by the user if they want it.
+- The request is a file of its own, not a field of the state, so that the state is written by the loop alone; and it is left out of the backup of the volume, so that a restore never starts a catch-up by itself. Removing it cancels the catch-up.
 
 An image derived from the official one, built on the host:
 
@@ -48,4 +57,4 @@ History by identifier:
 
 - History is asked from the time of the last complete pass, moved back by 10 minutes, and a record is new when its identifier is above the last one handled. Lidarr dates a record before it inserts it, so a date alone could miss one; identifiers grow with insertions.
 - A record leads to its album, not to its file: the path of a file may have changed since, and the rule changes nothing in a file that is already right.
-- On its first pass, with no state, the mark is set to now: what was imported before is reached only through its artist's tags, so a deployment writes no file by itself.
+- On its first pass, with no state, the mark is set to now: what was imported before is reached only through its artist's tags, or through the catch-up, which is asked by hand: a deployment still writes no file by itself.

@@ -1,6 +1,6 @@
 # Genre form cleanup
 
-Status: phase 1 done, phase 2 not started. Reviewed: 2026-12-28, a858cd467180
+Status: phase 1 done, phase 2 done (its By hand steps are the user's). Reviewed: 2026-12-28, a858cd467180
 
 ## Why
 
@@ -107,6 +107,8 @@ By hand: the user's, given to them in the final report with what is to be seen, 
 3. The write: `docker exec lidarr python3 /genre-tags/genre-tags.py cleanup --write`, then `docker logs -f lidarr 2>&1 | grep -E '^[0-9]{4}-'` until the line that says the catch-up is done, with its counts. Run the list again: it is empty, but for the files logged as failed or waiting.
 4. In Navidrome, after its scan: the albums that showed `Electronic;Metal;Rock` beside `OST` and `Soundtrack` show five chips, and the chips `1`, `13`, `17`, `79`, `92` are gone.
 5. Import an album of an artist with no `genre-…` tag: within about 10 minutes its genres are separate values in Navidrome.
+
+> Done as planned, with these differences: the request left by `docker exec` as root is removed by the loop running as `abc` (the image check shows it, `/config` being `abc`'s folder), so neither way of the Risk was needed; a request the loop cannot remove is logged (`cannot remove …`) and the catch-up is then done again at every pass until it is removed by hand; a request removed while its catch-up runs ends it before the next artist (`catch-up: cancelled, its request is gone`), so that "remove the file" cancels a catch-up that runs as well as one that waits; `cleanup` gives status 1 also when Lidarr did not give the files of one artist (the others are listed, and its last line says the list is not whole); a file modified less than 60 seconds ago is listed, since the catch-up writes it at a later pass; a backslash of a path or of a genre is escaped in the list as a tab and a line break are, so that the escapes can be told apart; the lines `cleanup` says on stderr carry a timestamp, as the log does; `cleanup` and `cleanup --write` need the Navidrome variables as `loop` does, which `docker exec` gets from the container; a pass stopped before its catch-up asks Lidarr for no artist and keeps the request; the cases of the list run it in the check's process, with the faked files, and the `script` helper (with stderr apart) covers what needs no file (the usage, a Lidarr with no file or down, `--write`, `once` with a request), mutagen not being on the controller; in the image check the catch-up runs on copies of the table's files made before their pass, so that the expectations of that pass hold as they are, and what it wrote is compared byte for byte with what the pass wrote; its second part also runs `cleanup` against the real Lidarr (no artist); the README's "Checks" names `check_backup_excludes.sh`.
 
 ## Order and dependencies
 

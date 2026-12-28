@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-# Checks the genre pass of Lidarr (playbooks/apps/lidarr/genre-tags.py): the rule from a tag to a genre, the form of the genres of a file (cut at ";", numbers named, duplicates removed), which files a pass handles, what it keeps in its state, what it logs and when it asks Navidrome for a scan; and that the image the container runs is the one the playbook builds.
+# Checks the genre pass of Lidarr (playbooks/apps/lidarr/genre-tags.py): the rule from a tag to a genre, the form of the genres of a file (cut at ";", numbers named, duplicates removed), which files a pass handles, what it keeps in its state, what it logs and when it asks Navidrome for a scan, the catch-up (the list of cleanup, the request of cleanup --write, the pass that carries it out); and that the image the container runs is the one the playbook builds.
 # Runs on the controller only, with the standard library: Lidarr and Navidrome are fakes served on 127.0.0.1, and the files are faked too (the two functions that read and write the genres of a path, and the one that names a genre number, are replaced, since mutagen is not on the controller): each is an empty real file, for its modification time. Real files are checked in the image, by check_lidarr_genre_tags_image.sh.
 # That check reuses the fakes of this file, in its container:
 #   check_lidarr_genre_tags.py serve <data.json> <Lidarr's port> <Navidrome's port> <file that gets one line a scan asked>
-# where data.json holds {"tags": [...], "history": [...], "trackfiles": [...]} as Lidarr's API gives them.
+# where data.json holds {"tags": [...], "history": [...], "trackfiles": [...]} as Lidarr's API gives them. The artists it answers are those of the track files and of the tags, and one more that has no file.
 
 import datetime
 import hashlib
@@ -33,10 +33,12 @@ PASSWORD = "fake-password"
 CUT_SHORT = object()
 GARBLED = object()
 DATE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+# An artist the fake Lidarr always knows, and that has no file
+IDLE_ARTIST = 9999
 
 
 class Fakes:
-    """A fake Lidarr (the three requests of the pass) and a fake Navidrome (startScan), each on its own port."""
+    """A fake Lidarr (the three requests of the pass, and the artists the catch-up asks for) and a fake Navidrome (startScan), each on its own port."""
 
     def __init__(self, lidarr_port=0, navidrome_port=0, scans_file=None):
         self.scans_file = scans_file
@@ -52,7 +54,7 @@ class Fakes:
         self.trackfiles = []  # {id, path, artistId, albumId}
         self.url_base = ""
         self.lidarr_mode = "ok"  # or: 401, not json, not a list, bad tags, bad history
-        self.broken = set()  # the trackfile queries answered 500, such as "albumId=3"
+        self.broken = set()  # the trackfile queries answered 500, such as "albumId=3", and "artist" for the list of the artists
         self.unlisted = set()  # the trackfile queries answered by something that is not a list
         self.cut = set()  # the trackfile queries whose answer is cut short
         self.navidrome_mode = "ok"  # or: error, failed, garbled
@@ -112,6 +114,12 @@ class Fakes:
             if self.lidarr_mode == "bad history":
                 return 200, [{"id": "7", "date": "x", "eventType": "trackFileImported", "artistId": 1, "albumId": 1}]
             return 200, [record for record in self.history if datetime.datetime.strptime(record["date"], DATE_FORMAT) >= since]
+        if path == "artist":
+            if "artist" in self.broken:
+                return 500, {"message": "broken"}
+            # The artists of the track files and of the tags, and one with no file; not in the order of their identifiers, which Lidarr does not promise
+            artists = {file["artistId"] for file in self.trackfiles} | {artist for tag in self.tags for artist in tag["artistIds"]} | {IDLE_ARTIST}
+            return 200, [{"id": artist, "artistName": f"Artist {artist}", "path": f"/music/Artist {artist}", "monitored": True} for artist in sorted(artists, reverse=True)]
         if path == "trackfile":
             if url.query in self.cut:
                 return 200, CUT_SHORT
@@ -214,6 +222,7 @@ class Case:
         self.music = self.folder / "music"
         self.music.mkdir()
         self.state_file = self.folder / "genre-tags.json"
+        self.request = self.folder / "genre-tags.cleanup"
         self.genres = {}  # path: the values of its genre field, or the exception that reading it raises
         self.on_write = {}  # path: what to call, or the exception to raise, when it is written
         self.read = []
@@ -230,7 +239,7 @@ class Case:
     def new_passes(self, **environment):
         return genre_tags.GenreTags(genre_tags.Settings({
             "NAVIDROME_URL": f"http://127.0.0.1:{fakes.navidrome_port}", "NAVIDROME_USER": "fake-user", "NAVIDROME_PASSWORD": PASSWORD,
-            "LIDARR_CONFIG": str(self.folder / "config.xml"), "MUSIC_DIR": str(self.music), "STATE_FILE": str(self.state_file), **environment,
+            "LIDARR_CONFIG": str(self.folder / "config.xml"), "MUSIC_DIR": str(self.music), "STATE_FILE": str(self.state_file), "CLEANUP_REQUEST": str(self.request), **environment,
         }))
 
     def tag(self, label, *artists):
@@ -273,6 +282,22 @@ class Case:
         if raised is not None:
             fail(f"the pass raised {type(raised).__name__}: {raised}")
         return self.last_log
+
+    def cleanup(self):
+        """The list of the catch-up, as cleanup gives it. Returns its status, its lines on stdout, and what it said on stderr."""
+        stdout, stderr, sys.stdout, sys.stderr = sys.stdout, sys.stderr, io.StringIO(), io.StringIO()
+        status = raised = None
+        try:
+            status = self.passes.list_cleanup()
+        except Exception as error:
+            raised = error
+        finally:
+            lines, self.last_log = sys.stdout.getvalue().splitlines(keepends=True), sys.stderr.getvalue()
+            sys.stdout, sys.stderr = stdout, stderr
+        self.log += self.last_log
+        if raised is not None:
+            fail(f"the list raised {type(raised).__name__}: {raised}")
+        return status, lines, self.last_log
 
     def first_pass(self):
         """The first pass ever, before anything is tagged: it leaves a state."""
@@ -995,11 +1020,268 @@ try:
     expect_equal(len(fakes.scans), 0, "the scans asked")
     case.expect_written()
 
-    def script(case, *arguments, timeout=20, stop_after=None, **environment):
-        """Runs the script itself, as the container does. Returns its status and its output."""
+    case = Case("cleanup lists the files a catch-up would write, of a tagged and of an untagged artist, one line a file, and writes nothing")
+    case.tag("genre-_ost", 1)
+    case.write_state(artists={"1": ["genre-_ost"]})
+    state = case.state_file.read_bytes()
+    joined = case.file(1, 10, "1.mp3", ["Electronic;Metal;Rock", "soundtrack"])
+    case.file(1, 10, "2.mp3", ["Rock", "OST"])
+    untagged = case.file(2, 20, "1.flac", ["Rock;Pop"])
+    case.file(2, 20, "2.flac", ["Rock", "Pop"])
+    # A field that would be left with nothing is not written: no line
+    case.file(2, 20, "3.flac", [" ; "])
+    case.file(2, 20, "4.m4a", [])
+    # A file Lidarr may still be writing is one the catch-up will write, later
+    fresh = case.file(2, 21, "1.flac", ["Jazz;Rock"], age=5)
+    kept = case.file(2, 21, "2.mp3", ["Rock;250"])
+    odd = case.file(2, 21, "a\tb\nc.flac", ["Rock\tn\\Roll;Pop\nSoul"])
+    wav = case.file(3, 30, "1.wav", genre_tags.Skipped("its type has no genre field handled (WAVE)"))
+    broken = case.file(3, 30, "2.flac", OSError("Input/output error"))
+    outside = case.file(3, 30, "x", ["Rock;Pop"], path=f"{case.music}/../elsewhere.flac")
+    status, lines, errors = case.cleanup()
+    expect_equal(status, 0, "the status")
+    expect_equal(lines, [
+        f"{joined}\tElectronic;Metal;Rock | soundtrack\tElectronic | Metal | Rock | soundtrack | OST\n",
+        f"{untagged}\tRock;Pop\tRock | Pop\n",
+        f"{fresh}\tJazz;Rock\tJazz | Rock\n",
+        f"{kept}\tRock;250\tRock | 250\n",
+        odd.replace("\t", "\\t").replace("\n", "\\n") + "\tRock\\tn\\\\Roll;Pop\\nSoul\tRock\\tn\\\\Roll | Pop\\nSoul\n",
+    ], "the list")
+    expect(all(line.count("\t") == 2 for line in lines), f"each line should have three fields: {lines}")
+    case.expect_logged(f"{wav}: skipped, its type has no genre field handled (WAVE)")
+    case.expect_logged(f"{broken}: failed: OSError: Input/output error")
+    case.expect_logged(f"{outside}: failed: ValueError: not under")
+    case.expect_logged(f"{kept}: '250' holds a genre number mutagen does not know, it is kept as it is")
+    case.expect_logged("4 artist(s), 12 file(s) read: 5 to write, 1 skipped, 2 failed")
+    expect_equal(len(errors.splitlines()), 5, "the lines on stderr")
+    case.expect_written()
+    expect_equal(case.state_file.read_bytes(), state, "the state file")
+    expect(not case.request.exists(), "no request should be left")
+    expect_equal(len(fakes.scans), 0, "the scans asked")
+    expect_equal([call for call in fakes.calls if not call.startswith("tag/")], ["artist", "trackfile?artistId=1", "trackfile?artistId=2", "trackfile?artistId=3", f"trackfile?artistId={IDLE_ARTIST}"], "the requests to Lidarr, the artists in the order of their identifiers")
+    expect_equal(sorted(path.name for path in case.folder.iterdir()), ["config.xml", "elsewhere.flac", "genre-tags.json", "music"], "the files of the folder: the state, the music and the file outside of it, and nothing new")
+
+    case = Case("cleanup with no state lists as well, and leaves none; files already right give an empty list")
+    case.tag("genre-_ost", 1)
+    path = case.file(1, 10, "1.flac", ["Rock"])
+    case.file(2, 20, "1.flac", ["Rock"])
+    status, lines, errors = case.cleanup()
+    expect_equal((status, lines), (0, [f"{path}\tRock\tRock | OST\n"]), "the status and the list")
+    expect(not case.state_file.exists(), "no state should be written")
+    case.genres[path] = ["Rock", "OST"]
+    status, lines, errors = case.cleanup()
+    expect_equal((status, lines), (0, []), "the status and the list, once the files are right")
+    case.expect_logged("3 artist(s), 2 file(s) read: 0 to write, 0 skipped, 0 failed", log=errors)
+
+    case = Case("cleanup, Lidarr down: status 1 and no line; an artist whose files Lidarr does not give: the others are listed, status 1")
+    case.tag("genre-_ost", 1)
+    case.file(1, 10, "1.flac", ["Rock"])
+    other = case.file(2, 20, "1.flac", ["Rock;Pop"])
+    for mode in ("down", "artist", "not json"):
+        if mode == "down":
+            case.configure(port=closed_port())
+        elif mode == "artist":
+            fakes.broken = {"artist"}
+        else:
+            fakes.lidarr_mode = mode
+        status, lines, errors = case.cleanup()
+        expect_equal((status, lines), (1, []), f"the status and the list ({mode})")
+        expect("Lidarr unreachable or unexpected, nothing listed" in errors, f"stderr should say why ({mode}): {errors!r}")
+        case.configure()
+        fakes.broken = set()
+        fakes.lidarr_mode = "ok"
+    fakes.broken = {"artistId=1"}
+    status, lines, errors = case.cleanup()
+    expect_equal((status, lines), (1, [f"{other}\tRock;Pop\tRock | Pop\n"]), "the status and the list, without the files of one artist")
+    case.expect_logged("artist 1: failed: trackfile?artistId=1: HTTP 500", log=errors)
+    case.expect_logged("the list is not whole", log=errors)
+    case.expect_written()
+    expect(not case.state_file.exists() and not case.request.exists(), "neither a state nor a request should be written")
+
+    def ask(case):
+        """Leaves the request of a catch-up, as cleanup --write does."""
+        case.request.write_text("asked\n")
+
+    def catch_up_calls():
+        return [call for call in fakes.calls if call == "artist" or call.startswith("trackfile")]
+
+    case = Case("a request makes the next pass clean the files of tagged and untagged artists, merge the genres of the tagged one, ask one scan and remove the request; a second pass does no catch-up")
+    case.tag("genre-_ost", 1)
+    case.write_state(artists={"1": ["genre-_ost"]})
+    joined = case.file(1, 10, "1.mp3", ["Electronic;Metal;Rock", "soundtrack"])
+    bare = case.file(1, 11, "1.flac", ["Rock"])
+    right = case.file(1, 11, "2.flac", ["Rock", "OST"])
+    untagged = case.file(2, 20, "1.flac", ["Rock;Pop"])
+    clean = case.file(2, 20, "2.flac", ["Rock", "Pop"])
+    lone = case.file(2, 20, "3.flac", [";"])
+    case.file(3, 30, "1.flac", ["Hip Hop/Rap"])
+    log = case.run()
+    expect_equal((log, case.written, catch_up_calls()), ("", [], []), "with no request: the log, the files written, and no artist asked of Lidarr")
+    ask(case)
+    status, listed, _ = case.cleanup()
+    fakes.calls.clear()
+    log = case.run()
+    case.expect_written(joined, bare, untagged)
+    expect_equal([line.split("\t")[0] for line in listed], case.written, "the files the list gave, against the files written")
+    expect_equal(case.genres[joined], ["Electronic", "Metal", "Rock", "soundtrack", "OST"], "the genres of the tagged artist's file")
+    expect_equal(case.genres[bare], ["Rock", "OST"], "the genres of a file of the tagged artist that was clean but lacked the artist's genre")
+    expect_equal(case.genres[untagged], ["Rock", "Pop"], "the genres of the untagged artist's file")
+    expect_equal(case.genres[lone], [";"], "the genres of a file that would be left with none")
+    expect_equal(catch_up_calls(), ["artist", "trackfile?artistId=1", "trackfile?artistId=2", "trackfile?artistId=3", f"trackfile?artistId={IDLE_ARTIST}"], "the artists asked, in the order of their identifiers")
+    expect_equal([line.split(" ", 1)[1] for line in log.splitlines()], [
+        "catch-up: starts, 4 artist(s)",
+        "catch-up: Artist 1 (artist 1): 2 file(s) written, 0 failed, 0 waiting",
+        "catch-up: Artist 2 (artist 2): 1 file(s) written, 0 failed, 0 waiting",
+        "catch-up: done, 4 artist(s), 7 file(s) read: 3 written, 0 failed, 0 waiting",
+    ], "the log")
+    expect_equal(len(fakes.scans), 1, "the scans asked")
+    expect(not case.request.exists(), "the request should be removed")
+    expect_equal(case.state()["artists"], {"1": ["genre-_ost"]}, "the artists of the state")
+    expect_equal((case.state()["retry_albums"], case.state()["writing"]), ([], None), "the albums to try again and the file being written")
+    fakes.calls.clear()
+    log = case.run()
+    case.expect_written(joined, bare, untagged)
+    expect_equal((log, catch_up_calls(), len(fakes.scans)), ("", [], 1), "the pass after: its log, what it asks of Lidarr, the scans asked")
+    expect_equal(case.cleanup()[1], [], "the list, after the catch-up")
+
+    case = Case("a catch-up comes after the usual work of its pass, and the first pass ever carries one out too")
+    case.tag("genre-_ost", 1)
+    tagged = case.file(1, 10, "1.flac", ["Rock;Pop"])
+    untagged = case.file(2, 20, "1.flac", ["Rock;Pop"])
+    ask(case)
+    log = case.run()
+    case.expect_written(tagged, untagged)
+    expect_equal(catch_up_calls(), ["trackfile?artistId=1", "artist", "trackfile?artistId=1", "trackfile?artistId=2", f"trackfile?artistId={IDLE_ARTIST}"], "the file lists asked")
+    expect_equal(case.genres[tagged], ["Rock", "Pop", "OST"], "the genres of the tagged artist's file, written once")
+    case.expect_logged("1 artist(s), 0 album(s): 1 file(s) written, 0 failed, 0 waiting")
+    case.expect_logged("catch-up: done, 3 artist(s), 2 file(s) read: 1 written, 0 failed, 0 waiting")
+    expect_equal(len(fakes.scans), 1, "the scans asked")
+    expect(not case.request.exists(), "the request should be removed")
+
+    case = Case("a stop in the middle of a catch-up keeps the request and what was written, and the next pass ends the work without rewriting")
+    case.write_state(history={"since": "2026-01-02T03:04:05Z", "last_id": 3})
+    done = case.file(1, 10, "1.flac", ["Rock;Pop"])
+    cut = case.file(2, 20, "1.flac", ["Rock;Pop"])
+    left = case.file(2, 20, "2.flac", ["Rock;Pop"])
+    later = case.file(3, 30, "1.flac", ["Rock;Pop"])
+    case.on_write[cut] = case.passes.stop.set
+    ask(case)
+    log = case.run()
+    case.expect_written(done, cut)
+    expect(case.request.exists(), "the request should be kept")
+    expect_equal(case.state()["history"], {"since": "2026-01-02T03:04:05Z", "last_id": 3}, "the mark")
+    expect_equal(len(fakes.scans), 1, "the scans asked, after a stop")
+    case.expect_logged("catch-up: stopped before the end, it starts again at the next pass: 2 artist(s), 2 file(s) read: 2 written, 0 failed, 0 waiting")
+    case.expect_logged("catch-up: done", 0)
+    case.passes = case.new_passes()
+    del case.on_write[cut]
+    case.run()
+    case.expect_written(done, cut, left, later)
+    case.expect_logged("catch-up: done, 4 artist(s), 4 file(s) read: 2 written, 0 failed, 0 waiting")
+    expect(not case.request.exists(), "the request should be removed, once the walk reached its last artist")
+    case.request.write_text("asked\n")
+    case.passes.stop.set()
+    fakes.calls.clear()
+    case.run()
+    expect_equal(catch_up_calls(), [], "a pass stopped before its catch-up asks Lidarr for no artist")
+    expect(case.request.exists(), "the request should be kept by a pass stopped before its catch-up")
+
+    case = Case("a file that fails or waits during a catch-up puts its album in the list to try again, and the request is still removed")
+    case.first_pass()
+    good = case.file(1, 10, "1.flac", ["Rock;Pop"])
+    broken = case.file(1, 10, "2.flac", OSError("Input/output error"))
+    unwritable = case.file(1, 11, "1.flac", ["Rock;Pop"])
+    case.on_write[unwritable] = PermissionError("Permission denied")
+    fresh = case.file(2, 20, "1.flac", ["Rock;Pop"], age=5)
+    wav = case.file(2, 21, "1.wav", genre_tags.Skipped("its type has no genre field handled (WAVE)"))
+    ask(case)
+    case.run()
+    case.expect_written(good)
+    expect(not case.request.exists(), "the request should be removed")
+    expect_equal(case.state()["retry_albums"], [{"artistId": 1, "albumId": 10}, {"artistId": 1, "albumId": 11}, {"artistId": 2, "albumId": 20}], "the albums to try again")
+    expect_equal(case.state()["writing"], None, "the file being written, after a write that failed")
+    case.expect_logged(f"{broken}: failed")
+    case.expect_logged(f"{unwritable}: failed")
+    case.expect_logged(f"{wav}: skipped")
+    case.expect_logged("catch-up: Artist 1 (artist 1): 1 file(s) written, 2 failed, 0 waiting")
+    case.expect_logged("catch-up: Artist 2 (artist 2): 0 file(s) written, 0 failed, 1 waiting, 1 skipped")
+    case.expect_logged("catch-up: done, 3 artist(s), 5 file(s) read: 1 written, 2 failed, 1 waiting, 1 skipped")
+    case.genres[broken] = ["Rock;Pop"]
+    del case.on_write[unwritable]
+    case.age(fresh, 61)
+    fakes.calls.clear()
+    case.run()
+    case.expect_written(good, broken, unwritable, fresh)
+    expect_equal(catch_up_calls(), ["trackfile?albumId=10", "trackfile?albumId=11", "trackfile?albumId=20"], "the file lists asked by the pass after: the albums, and no artist")
+    expect_equal(case.state()["retry_albums"], [], "the albums to try again, once written")
+
+    case = Case("the file being written is in the state during a write of the catch-up, and only then")
+    case.first_pass()
+    path = case.file(2, 20, "1.flac", ["Rock;Pop"])
+    seen = []
+    case.on_write[path] = lambda: seen.append(case.state()["writing"])
+    ask(case)
+    case.run()
+    expect_equal(seen, [{"path": path, "artistId": 2, "albumId": 20}], "the file being written, during the write")
+    expect_equal(case.state()["writing"], None, "the file being written, after the write")
+
+    case = Case("Lidarr failing for the artists, or for the files of one of them, keeps the request: the walk is done again at the next pass")
+    case.first_pass()
+    first = case.file(1, 10, "1.flac", ["Rock;Pop"])
+    second = case.file(2, 20, "1.flac", ["Rock;Pop"])
+    ask(case)
+    fakes.broken = {"artist"}
+    case.run()
+    case.expect_written()
+    expect(case.request.exists(), "the request should be kept when Lidarr does not give its artists")
+    case.expect_logged("the catch-up: failed, tried again at the next pass: artist: HTTP 500")
+    case.expect_logged("catch-up: starts", 0)
+    fakes.broken = {"artistId=1"}
+    case.run()
+    case.expect_written(second)
+    expect(case.request.exists(), "the request should be kept when Lidarr does not give the files of an artist")
+    case.expect_logged("artist 1: failed, tried again at the next pass: trackfile?artistId=1: HTTP 500")
+    case.expect_logged("catch-up: not done for 1 artist(s) whose files Lidarr did not give, it starts again at the next pass: 3 artist(s), 1 file(s) read: 1 written, 0 failed, 0 waiting")
+    expect_equal(case.state()["retry_albums"], [], "the albums to try again")
+    fakes.broken = set()
+    case.run()
+    case.expect_written(second, first)
+    case.expect_logged("catch-up: done, 3 artist(s), 2 file(s) read: 1 written, 0 failed, 0 waiting")
+    expect(not case.request.exists(), "the request should be removed")
+
+    case = Case("a request removed while its catch-up runs ends it before the next artist")
+    case.first_pass()
+    first = case.file(1, 10, "1.flac", ["Rock;Pop"])
+    second = case.file(1, 10, "2.flac", ["Rock;Pop"])
+    other = case.file(2, 20, "1.flac", ["Rock;Pop"])
+    case.on_write[first] = case.request.unlink
+    ask(case)
+    case.run()
+    case.expect_written(first, second)
+    expect_equal(case.genres[other], ["Rock;Pop"], "the genres of the next artist's file")
+    case.expect_logged("catch-up: cancelled, its request is gone: 1 artist(s), 2 file(s) read: 2 written, 0 failed, 0 waiting")
+    expect_equal(len(fakes.scans), 1, "the scans asked")
+    log = case.run()
+    expect_equal(log, "", "the log of the pass after")
+    case.expect_written(first, second)
+
+    case = Case("a request the loop cannot remove is said, and nothing else changes")
+    case.first_pass()
+    path = case.file(1, 10, "1.flac", ["Rock;Pop"])
+    case.request.mkdir()
+    (case.request / "kept").touch()
+    case.run()
+    case.expect_written(path)
+    case.expect_logged(f"cannot remove {case.request}")
+    case.expect_logged("catch-up: done, 2 artist(s), 1 file(s) read: 1 written, 0 failed, 0 waiting")
+    expect_equal(case.state()["retry_albums"], [], "the albums to try again")
+
+    def script(case, *arguments, timeout=20, stop_after=None, apart=False, **environment):
+        """Runs the script itself, as the container does. Returns its status and its output; with apart, its status, what it wrote on stdout and what it wrote on stderr."""
         process = subprocess.Popen(
-            [sys.executable, "-B", str(SCRIPT), *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            env={"PATH": os.environ.get("PATH", ""), "LIDARR_CONFIG": str(case.folder / "config.xml"), "MUSIC_DIR": str(case.music), "STATE_FILE": str(case.state_file), **environment},
+            [sys.executable, "-B", str(SCRIPT), *arguments], stdout=subprocess.PIPE, stderr=subprocess.PIPE if apart else subprocess.STDOUT, text=True,
+            env={"PATH": os.environ.get("PATH", ""), "LIDARR_CONFIG": str(case.folder / "config.xml"), "MUSIC_DIR": str(case.music), "STATE_FILE": str(case.state_file),
+                 "CLEANUP_REQUEST": str(case.request), **environment},
         )
         if stop_after is not None:
             deadline = time.time() + timeout
@@ -1007,19 +1289,25 @@ try:
                 time.sleep(0.05)
             process.send_signal(signal.SIGTERM)
         try:
-            output, _ = process.communicate(timeout=timeout)
+            output, errors = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             process.kill()
-            output, _ = process.communicate()
-            return "timeout", output
-        case.log += output
-        return process.returncode, output
+            output, errors = process.communicate()
+            return ("timeout", output, errors) if apart else ("timeout", output)
+        case.log += output + (errors or "")
+        return (process.returncode, output, errors) if apart else (process.returncode, output)
 
     navidrome = {"NAVIDROME_URL": f"http://127.0.0.1:{fakes.navidrome_port}", "NAVIDROME_USER": "fake-user", "NAVIDROME_PASSWORD": PASSWORD}
 
     case = Case("the script: its usage, the variables it requires")
     expect_equal(script(case, "twice", **navidrome)[0], 2, "the status with a wrong argument")
     expect_equal(script(case, "once", "more", **navidrome)[0], 2, "the status with two arguments")
+    for arguments in (("cleanup", "--wrong"), ("cleanup", "--write", "more"), ("once", "--write"), ("loop", "--write"), ("--write",)):
+        status, output, errors = script(case, *arguments, apart=True, **navidrome)
+        expect_equal((status, output), (2, ""), f"the status and stdout with {' '.join(arguments)}")
+        expect("[loop|once|cleanup [--write]]" in errors, f"the usage should be given with {' '.join(arguments)}: {errors!r}")
+    expect(not case.request.exists(), "no request should be left")
+    expect_equal(fakes.calls, [], "the requests to Lidarr")
     for name in navidrome:
         status, output = script(case, "once", **{other: value for other, value in navidrome.items() if other != name})
         expect(status == 2 and name in output, f"without {name} the script should stop and name it: {status}, {output!r}")
@@ -1041,6 +1329,41 @@ try:
     expect_equal((status, output), (0, ""), "with no argument, stopped during its first wait: the status and the output")
     expect(time.time() - started < 10, "a stop during the wait before the first pass (60 seconds) should exit at once")
     expect_equal(fakes.calls, [], "the requests to Lidarr before the first pass")
+
+    case = Case("the script, cleanup: the list alone on stdout, the rest on stderr; Lidarr down: status 1 and nothing on stdout")
+    status, output, errors = script(case, "cleanup", apart=True, **navidrome)
+    expect_equal((status, output), (0, ""), "the status and stdout, with no file to write")
+    expect("1 artist(s), 0 file(s) read: 0 to write, 0 skipped, 0 failed" in errors, f"stderr should hold the summary: {errors!r}")
+    case.configure(port=closed_port())
+    status, output, errors = script(case, "cleanup", apart=True, **navidrome)
+    expect_equal((status, output), (1, ""), "the status and stdout, Lidarr down")
+    expect("Lidarr unreachable or unexpected, nothing listed" in errors and "Connection refused" in errors, f"stderr should say why: {errors!r}")
+    expect(not case.state_file.exists() and not case.request.exists(), "neither a state nor a request should be written")
+    expect_equal(len(fakes.scans), 0, "the scans asked")
+
+    case = Case("the script, cleanup --write: leaves the request and nothing else; a second call says it is there and leaves it")
+    status, output, errors = script(case, "cleanup", "--write", apart=True, **navidrome)
+    expect_equal((status, output), (0, ""), "the status and stdout")
+    expect(case.request.is_file(), "the request should be created")
+    expect(str(case.request) in errors and "next pass" in errors and "docker logs" in errors, f"stderr should say what happens next: {errors!r}")
+    expect_equal(sorted(path.name for path in case.folder.iterdir()), ["config.xml", "genre-tags.cleanup", "music"], "the files of the folder")
+    expect_equal((fakes.calls, len(fakes.scans)), ([], 0), "the requests to Lidarr and the scans asked")
+    case.age(str(case.request), 600)
+    before = (case.request.read_bytes(), case.request.stat().st_mtime)
+    status, output, errors = script(case, "cleanup", "--write", apart=True, **navidrome)
+    expect_equal((status, output), (0, ""), "the status and stdout of a second call")
+    expect("already" in errors, f"stderr should say the request is already there: {errors!r}")
+    expect_equal((case.request.read_bytes(), case.request.stat().st_mtime), before, "the request, after a second call")
+    status, output, errors = script(case, "cleanup", "--write", apart=True, CLEANUP_REQUEST=str(case.folder / "nowhere" / "genre-tags.cleanup"), **navidrome)
+    expect(status == 1 and "nowhere" in errors, f"a request that cannot be left should be said, status 1: {status}, {errors!r}")
+
+    case = Case("the script, once: a request left by cleanup --write is carried out and removed")
+    script(case, "cleanup", "--write", **navidrome)
+    status, output = script(case, "once", **navidrome)
+    expect_equal(status, 0, "the status")
+    case.expect_logged("catch-up: starts, 1 artist(s)", log=output)
+    case.expect_logged("catch-up: done, 1 artist(s), 0 file(s) read: 0 written, 0 failed, 0 waiting", log=output)
+    expect(not case.request.exists(), "the request should be removed")
 
     case = Case("the image: compose.yml.j2 names the version of the Dockerfile's FROM line")
     # The playbook builds homelab-lidarr:<the version of the FROM line>, and the container runs what the image line names
