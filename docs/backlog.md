@@ -18,16 +18,6 @@ Follow-ups:
 - [ ] Leftovers in `downloads/soulseek` (covers, `.nfo`, emptied folders, tracks that were not filed) are cleaned by hand. Open question for the user: may the import delete them? Their "pas de point 4" was read as a no.
 - [ ] The recursive `chown` of `/mnt/media/downloads` in slskd's playbook (`post_tasks`) walks the whole NFS folder at each deployment.
 
-## Genres from Lidarr's tags
-
-The files of an artist get, as genres, its Lidarr tags that start with `genre-` (`ansible/playbooks/apps/lidarr/README.md`, `docs/decisions/lidarr-genres-from-artist-tags.md`). Deployed on prod on 2026-12-28: the image built, the pass running every 5 minutes, a second deployment that recreated nothing, and the first artists tagged, their files written.
-
-Follow-ups:
-
-- [ ] Several genres joined in one string in the MP3 files: seen on 2026-12-28 on two albums of the library, whose ID3v2.3 genre frame held one value such as `Electronic;Metal;Rock`, not written by the pass. The pass does not split it and adds its genres as values beside it, so Navidrome shows `Electronic;Metal;Rock`, `OST`, `Soundtrack`. To find out: which tool writes that string (Lidarr, or Picard), whether Navidrome showed it as separate genres before the pass added values to the frame, and whether Navidrome can split it by a setting; then decide where it is put right. A change of its own.
-- [ ] Whether the Tubifarry plugin uses Lidarr's tags, and what a `genre-…` tag on an artist does there.
-- [ ] The task that renders `singles-import.env` in beets' playbook has no `diff: false`: a run with `--diff` (the dry run of the root README) prints `beets_navidrome_password` on the terminal when the file is new or changes. Lidarr's `genre-tags.env` task has it.
-
 ## Backups
 
 Follow-ups:
