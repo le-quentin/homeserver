@@ -1,0 +1,2 @@
+agent-edits:
+  allow-in-main-worktree: [docs/, ansible/, README.md] # plugin default
