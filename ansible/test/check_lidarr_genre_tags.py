@@ -904,7 +904,7 @@ try:
     images = re.findall(r"^ +image: *(\S+)", (lidarr / "compose.yml.j2").read_text(), re.MULTILINE)
     expect_equal(len(built), 1, "the FROM lines of the Dockerfile that name a version")
     expect_equal(len(images), 1, "the image lines of compose.yml.j2")
-    # Another image on that line is "The way back" of the README: the previous image, which is not built here
+    # Another image on that line is not built here
     # The quotes YAML allows around the value are not part of the image's name
     image = images[0].strip("\"'") if images else ""
     if built and image.startswith("homelab-lidarr"):

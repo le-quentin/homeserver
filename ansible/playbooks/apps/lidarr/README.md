@@ -88,7 +88,7 @@ What the deployment takes from the image (seen on `lscr.io/linuxserver/lidarr:3.
 - The official image is Alpine 3.24.4 and has neither python nor any tool that writes tags (`python3`, `ffmpeg`, `metaflac`, `id3v2`, `mid3v2` absent; `bash`, `curl`, `jq` present). `py3-mutagen` is 1.47.0-r2 in its `community` repository and brings python 3.14.11.
 - The build: the `Dockerfile` is copied to `/srv/apps/lidarr/image/`, a folder of its own, so that `genre-tags.env` (a secret) is not in what the build sends to docker. The image is `homelab-lidarr:<the version of the FROM line>`, in the host's image store only.
 - `genre-tags.service` is mounted read-only as `/custom-services.d/genre-tags`: a custom service of the linuxserver image, copied when the container starts and supervised as `custom-svc-genre-tags`, which runs the script in `loop` mode as the image's user `abc` (`PUID`/`PGID`) and is started again if it exits. On the host the file must be **owned by root, mode 0755** (executable, not writable by others): the image warns otherwise, and took the file all the same when tried. A change of the service or of the script needs the container recreated or restarted (a running loop keeps the script it started with).
-- Without `python3` in the image, the service says so once (`genre-tags: no python3 in this image, the genre pass does not run`) and sleeps: this is what happens on the image "The way back" puts back.
+- Without `python3` in the image, the service says so once (`genre-tags: no python3 in this image, the genre pass does not run`) and sleeps.
 - The variables of the script come from `genre-tags.env` (the service gets the container's environment through `with-contenv`): `NAVIDROME_URL=http://navidrome:4533`, `NAVIDROME_USER`, `NAVIDROME_PASSWORD`. The others keep their defaults (above). Lidarr's API key is not in the inventory: the pass reads it from `/config/config.xml`, and calls `localhost`.
 - Lidarr answers a few seconds after the container starts; the first pass waits 60 seconds (`STARTUP_WAIT`).
 - A stop: the service receives TERM at once, and the image waits for it as long as docker's grace time runs (a service that took 40 seconds to exit was waited for, with 60 seconds of grace), then the container exits about 3 seconds later, with code 0. With docker's default 10 seconds, a pass still writing a large file would be killed: hence the 2 minutes. The pass ends after the file it is writing; during a wait it exits at once (the check's stop takes 3 seconds).
@@ -97,7 +97,7 @@ What the deployment takes from the image (seen on `lscr.io/linuxserver/lidarr:3.
 
 From `ansible/`:
 
-- `python3 test/check_lidarr_genre_tags.py`: the rule and the decisions of the pass, with a fake Lidarr and a fake Navidrome on `127.0.0.1` and faked files (mutagen is not on the controller), and that the image line of `compose.yml.j2` names the version of the `Dockerfile`'s `FROM` line (compared only while that line names `homelab-lidarr`: "The way back" puts another image there); the standard library only; listed in `test/run_all.sh`.
+- `python3 test/check_lidarr_genre_tags.py`: the rule and the decisions of the pass, with a fake Lidarr and a fake Navidrome on `127.0.0.1` and faked files (mutagen is not on the controller), and that the image line of `compose.yml.j2` names the version of the `Dockerfile`'s `FROM` line (compared only while that line names `homelab-lidarr`); the standard library only; listed in `test/run_all.sh`.
 - `sh test/check_lidarr_genre_tags_image.sh`, in two parts. The real pass in the image the `Dockerfile` builds, on throwaway files of every format (made with the ffmpeg of the beets image), against the same fake Lidarr: the genres expected, every other tag, the embedded cover, the version of each ID3 tag and the audio unchanged, the files not handled untouched, and a second pass that writes nothing. Then the container as the deployment starts it, with a real Lidarr on an empty `/config`: the service taken by the image with no warning and the pass running as `abc`; a tag created through Lidarr's real API and the real answers of `tag/detail` and `history/since` accepted by the pass, which logs nothing; a stop that takes a few seconds and exits 0; and the same files on the official image, where the service says once that there is no python and Lidarr runs. It needs docker and the internet (the build downloads `py3-mutagen`), so it is run by hand, after a change of the two functions of `genre-tags.py` that touch the files (`read_genres`, `write_genres`), of `genre-tags.service`, of the `Dockerfile` or of the image's version. It builds the image as `homelab-lidarr-check` and removes it at its end, with the container it starts.
 
 ## Migrated from the quick-fix image
@@ -110,34 +110,4 @@ What the migration showed:
 - **The library**: the artists and their track counts were the same before and after; System > Status shows 3.1.6.5079.
 - **The metadata server**: an artist was found by a text search and added on the official server, with no plugin setting, and an album was downloaded. The fallback to `api.musicinfo.pro` was not needed and was not set.
 - **Tubifarry**: the plugin installed under 2.13 is still loaded (its Slskd indexer answers a search), but System > Plugins lists no installed plugin, and the logs show `SpotifyRequestGenerator: Error occurred while creating a Spotify token` at startup. Neither is explained. Its Slskd indexer was switched off for searches in Settings > Indexers, until slskd as a download source is set up on purpose.
-- **`lidarr-plugins`**: the second instance, on the same quick-fix image, was removed from the host by a one-off play, since deleted. Its Docker volume, `lidarr-plugins-config`, is kept: `docker volume rm lidarr-plugins-config` on the host deletes it when it is no longer wanted. The quick-fix image is left on the host: the way back needs it.
-
-### The way back, while the snapshot is kept
-
-The snapshot made just before the migration is `60c71e1d` (2026-12-27 13:06). The retention keeps the last snapshot of each of the last 7 days, so it is there at least until 2027-01-02; `restic snapshots` on the host says whether it still is afterwards. This section goes once the way back is no longer wanted. All commands are run from `ansible/`, in this order:
-
-1. Put the previous image back on the image line of `playbooks/apps/lidarr/compose.yml.j2`, which holds `image: homelab-lidarr:3.1.6.5079-ls54` (the image derived from the official one):
-
-        image: blampe/lidarr:lidarr-plugins-2.13.1.4678
-
-   and deploy it:
-
-        ansible-playbook -i inventories/prod playbooks/apps/lidarr/main.yaml
-
-   The old image may fail to start on the migrated database: expected, the next step replaces the whole volume.
-
-   Nothing else of the compose file changes: the files of the genre pass stay mounted, and the playbook still builds the derived image, which nothing runs. The genre pass then does nothing: the previous image has no python, and the service says so once in `docker logs lidarr` and sleeps. This was tried on the official image without python only (`test/check_lidarr_genre_tags_image.sh`), not on `blampe/lidarr:lidarr-plugins-2.13.1.4678`: if the service does anything else there (an error line that repeats), remove its mount from `compose.yml.j2` and deploy again.
-
-2. Restore the snapshot:
-
-        ANSIBLE_STDOUT_CALLBACK=default ansible-playbook -i inventories/prod playbooks/restore-app.yaml -e app=lidarr -e restore_volume=config -e restore_snapshot=60c71e1d
-
-   Lidarr is stopped, the volume is replaced by the snapshot's content, and Lidarr is started again. To see: the line `Restore complete for 'config' from snapshot '60c71e1d'`.
-
-Why this order: the restore ends by starting Lidarr from the compose file on the host. With the new image still there, the restored database would be migrated again at once.
-
-To check then: System > Status shows 2.13.1.4678, and the artists are there. The restored volume holds no state of the genre pass (the snapshot was made before it existed), and the files keep the genres already written: a later return to the derived image starts as a first pass, which handles every artist that then has `genre-…` tags. The artist and album images are downloaded again by Lidarr: `MediaCover` is not in the snapshot. Everything Lidarr did since the migration (artists added, albums imported) is not in its database any more; the files stay in `/music`.
-
-If the identifier is no longer found (the snapshot left the retention), the restore fails before it touches the volume. The second net is then the zip made by Lidarr itself before the migration (System > Backup, downloaded by hand), restored under the old image: System > Backup, restore from the uploaded file. That needs the old image to start, and nothing was rehearsed or read on whether it starts on the migrated database. If it does not, there is no UI to upload the zip into: the way left is to give the old image an empty `lidarr-config` volume so that it starts as a new instance, then restore the zip there. That is a volume removed by hand on the host, which no playbook of this repository does: it is yours to decide then, the migrated volume copied aside first.
-
-The image line of `compose.yml.j2` then stays on the previous image until the migration is tried again: any deployment from a checkout that names the new image migrates the database.
+- **`lidarr-plugins`**: the second instance, on the same quick-fix image, was removed from the host by a one-off play, since deleted. Its Docker volume, `lidarr-plugins-config`, is kept: `docker volume rm lidarr-plugins-config` on the host deletes it when it is no longer wanted. The quick-fix image is left on the host.

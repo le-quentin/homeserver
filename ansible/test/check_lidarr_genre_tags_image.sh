@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks the genre pass of Lidarr (playbooks/apps/lidarr/genre-tags.py) in the image its Dockerfile builds, in two parts.
 # First on real files: the python and the mutagen of that image write the genres of throwaway files of every format handled, and nothing else of them (the other tags, the embedded cover, the version of an ID3 tag, the audio). The files are made with the ffmpeg and the mutagen of the beets image (Lidarr's has no ffmpeg); Lidarr and Navidrome are the fakes of check_lidarr_genre_tags.py, run in the same container as the pass.
-# Then the container as the deployment starts it (genre-tags.service as a custom service of the image, a real Lidarr on an empty /config): the service is taken and runs the pass as abc, the pass accepts the real answers of Lidarr's API, a stop takes a few seconds and exits 0; and the same files on the official image, which has no python ("The way back" of the README): the service says so once and Lidarr runs.
+# Then the container as the deployment starts it (genre-tags.service as a custom service of the image, a real Lidarr on an empty /config): the service is taken and runs the pass as abc, the pass accepts the real answers of Lidarr's API, a stop takes a few seconds and exits 0; and the same files on the official image, which has no python: the service says so once and Lidarr runs.
 # Needs docker and the internet (it pulls the two images when they are missing, and the build downloads py3-mutagen from Alpine's mirrors): this is why it is not in run_all.sh. Run it by hand after changing genre-tags.py's two functions that touch the files, genre-tags.service, the Dockerfile or the image's version. It builds the image under a throwaway tag and removes it at its end, with the one container it starts.
 
 CHECK_IMAGE="homelab-lidarr-check"
@@ -469,7 +469,7 @@ if start_lidarr "$CHECK_IMAGE" container; then
 fi
 docker rm -f "$CONTAINER" > /dev/null 2>&1
 
-echo "== the way back: the same files on the official image, which has no python"
+echo "== no python: the same files on the official image"
 if start_lidarr "$OFFICIAL_IMAGE" wayback; then
   # Long enough for the image to start the service again, were it to exit
   sleep 5

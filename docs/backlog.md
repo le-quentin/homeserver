@@ -12,6 +12,5 @@
 
 The migration was done on 2026-12-27 (`ansible/playbooks/apps/lidarr/README.md` says what it showed).
 
-- [ ] Remove "The way back" from Lidarr's README: the way back is no longer wanted.
 - [ ] Tubifarry is loaded but System > Plugins lists no installed plugin, and it logs a Spotify token error at startup: find out why, or install it again from its GitHub URL, when the next step is taken up.
 - [ ] The next step: slskd as a download source inside Lidarr. Tubifarry's Slskd indexer is already there, switched off for searches; whether it is the plugin to use is not chosen yet.
