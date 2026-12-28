@@ -16,7 +16,7 @@
 # - a stop (TERM, INT) is noticed between two files: the pass ends there, the mark in the history does not move, and what was finished is kept.
 # - when at least one file was written, Navidrome is asked for a scan (startScan of the Subsonic API, with a salted token, never the password). A failed request changes nothing else.
 # - the catch-up puts right the files Lidarr already has, which a pass reaches only through an import, a retag or a tag: "cleanup" asks Lidarr for its artists (GET artist) and, artist by artist in the order of their identifiers, for their files, and gives on stdout one line a file a catch-up would write, "<path><TAB><genres before><TAB><genres after>", the values of a field joined by " | ", a tab, a line break or a backslash of a path or of a genre shown escaped (\t, \n, \r, \\); it writes nothing, and what else it says (a file skipped or failed, a piece of a genre kept whole, its counts) goes to stderr. Its status is 1 when Lidarr did not answer, for the artists or for the files of one of them. A file modified less than 60 seconds ago is listed: the catch-up writes it once it is settled. "cleanup --write" writes no music file either: it leaves a request, the file /config/genre-tags.cleanup, and exits.
-# - a pass that finds the request carries the catch-up out after its usual work: every file of every artist of Lidarr is handled as a tagged artist's is, with the genres of its artist or none, the same guards and the same state. The loop is thus the only writer of the files and of the state, and a stop of the container waits for the file being written. The album of a file that fails or waits is kept to try again. The request is removed once the walk reached its last artist; it is kept, and the walk done again at the next pass (a file already right is read and not written), when a stop came or when Lidarr did not answer for the artists or for the files of one of them. Removing the request cancels the catch-up, before the next artist when it runs.
+# - a pass that finds the request carries the catch-up out after its usual work: every file of every artist of Lidarr is handled as a tagged artist's is, with the genres of its artist or none, the same guards and the same state, but for the files that usual work just wrote, which are left alone. The loop is thus the only writer of the files and of the state, and a stop of the container waits for the file being written. The album of a file that fails or waits is kept to try again. The request is removed once the walk reached its last artist and the pass saved its state; it is kept, and the walk done again at the next pass (a file already right is read and not written), when a stop came, when Lidarr did not answer for the artists or for the files of one of them, or when the state could not be written. Removing the request cancels the catch-up, before the next artist when it runs.
 # The library is never walked: the catch-up too asks Lidarr for its files. The log goes to stderr: one line for a pass that wrote, failed, skipped or left files waiting, one line a failed file when it is not the failure the previous pass logged for it, one line a genre of an artist that a format cannot hold and a piece of a genre kept whole, for a catch-up one line when it starts, one an artist that had a file written, failed, waiting or skipped, and one when it ends, with its counts, nothing for a pass with nothing to do.
 #
 # Usage: genre-tags.py [loop|once|cleanup [--write]]. Config through the environment, see Settings below.
@@ -456,11 +456,13 @@ class GenreTags:
         self.skipped = set()  # the files already logged as skipped
         self.unheld = set()  # the genres logged in this pass as ones a format cannot hold, each with whether the format is an MP3
         self.unknown = set()  # the genre numbers logged in this pass as ones mutagen does not know
+        self.wrote = set()  # the files this pass wrote
 
     def run_pass(self):
         settings = self.settings
         self.unheld = set()
         self.unknown = set()
+        self.wrote = set()
         started = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
         try:
             state = load_state(settings.state_file)
@@ -491,6 +493,7 @@ class GenreTags:
         counts = {"artists": 0, "albums": 0, "written": 0, "failed": 0, "waiting": 0, "skipped": 0}
         caught_up = {"artists": 0, "files": 0, "written": 0, "failed": 0, "waiting": 0, "skipped": 0}
         failures = {}
+        walked = False  # a catch-up reached its last artist: its request is to be removed
 
         albums = [(album["artistId"], album["albumId"]) for album in state["retry_albums"]]
         writing = state["writing"]
@@ -543,7 +546,7 @@ class GenreTags:
 
             # The catch-up, when it is asked: every file of every artist
             if os.path.exists(settings.cleanup_request) and not self.stop.is_set():
-                self.catch_up(state, lidarr, genres, caught_up, failures, retry)
+                walked = self.catch_up(state, lidarr, genres, caught_up, failures, retry)
         except StateNotWritten as error:
             log(f"cannot write {settings.state_file}, the pass ends there: {error}")
             self.failures = failures
@@ -568,6 +571,15 @@ class GenreTags:
             save_state(settings.state_file, state)
         except OSError as error:
             log(f"cannot write {settings.state_file}: {error}")
+            return
+        # Only now: until the state is saved, the albums the catch-up leaves to try again are in memory alone
+        if walked:
+            try:
+                os.remove(settings.cleanup_request)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                log(f"cannot remove {settings.cleanup_request}, the catch-up is done again at every pass until it is removed by hand: {error}")
 
     def in_trouble(self, message):
         if message != self.trouble:
@@ -595,8 +607,8 @@ class GenreTags:
             return False
         return self.handle_files(state, files, artist, genres, counts, failures)
 
-    def handle_files(self, state, files, artist, genres, counts, failures, unfinished=None):
-        """Handles these files of an artist, as handle says. The album of a file that failed or waits is added to unfinished when given."""
+    def handle_files(self, state, files, artist, genres, counts, failures, unfinished=None, leave=()):
+        """Handles these files of an artist, as handle says. The album of a file that failed or waits is added to unfinished when given. A file whose path is in leave is counted as read, and nothing more."""
         done = True
         for file in files:
             if self.stop.is_set():
@@ -604,6 +616,8 @@ class GenreTags:
             path = file["path"]
             if "files" in counts:
                 counts["files"] += 1
+            if path in leave:
+                continue
             try:
                 outcome = self.handle_file(state, path, genres, artist, file["albumId"])
             except Skipped as reason:
@@ -625,13 +639,13 @@ class GenreTags:
         return done
 
     def catch_up(self, state, lidarr, genres, totals, failures, retry):
-        """The catch-up a request asks for: handles every file of every artist of Lidarr, with the genres of its artist or none. The albums of the files that failed or wait are added to retry, and the request is removed once the walk reached the last artist."""
+        """The catch-up a request asks for: handles every file of every artist of Lidarr, with the genres of its artist or none. The albums of the files that failed or wait are added to retry. True when the walk is complete: it reached the last artist and Lidarr gave the files of each, and the request is then to be removed once retry is saved."""
         request = self.settings.cleanup_request
         try:
             artists = lidarr.artists()
         except LidarrError as error:
             self.fail(failures, "the catch-up", error)
-            return
+            return False
         log(f"catch-up: starts, {len(artists)} artist(s)")
 
         def tally(counts):
@@ -657,7 +671,8 @@ class GenreTags:
             counts = {"files": 0, "written": 0, "failed": 0, "waiting": 0, "skipped": 0}
             unfinished = []
             try:
-                self.handle_files(state, files, identifier, genres.get(identifier, []), counts, failures, unfinished)
+                # A file the usual work of this pass wrote is right, and would wait as one just modified
+                self.handle_files(state, files, identifier, genres.get(identifier, []), counts, failures, unfinished, leave=self.wrote)
             finally:
                 # Also when the state can no longer be written: what was written before counts for the scan
                 for name, count in counts.items():
@@ -675,12 +690,8 @@ class GenreTags:
             log(f"catch-up: not done for {missed} artist(s) whose files Lidarr did not give, it starts again at the next pass: {result}")
         else:
             log(f"catch-up: done, {result}")
-            try:
-                os.remove(request)
-            except FileNotFoundError:
-                pass
-            except OSError as error:
-                log(f"cannot remove {request}, the catch-up is done again at every pass until it is removed by hand: {error}")
+            return True
+        return False
 
     def list_cleanup(self):
         """The list of the files a catch-up would write, on stdout: one line a file, its path, its genres as they are and as they would be written. Writes nothing. Returns the status: 1 when Lidarr did not answer, for the artists or for the files of one of them."""
@@ -746,6 +757,7 @@ class GenreTags:
         finally:
             state["writing"] = None
             self.save(state)
+        self.wrote.add(path)
         return "written"
 
     def change_of(self, path, genres):
@@ -826,13 +838,26 @@ def request_cleanup(settings):
     """Leaves the request of a catch-up, for the loop to carry out. Returns the status."""
     request = settings.cleanup_request
     try:
-        with open(request, "x", encoding="utf-8") as file:
-            file.write(f"catch-up asked {datetime.datetime.now(datetime.timezone.utc).strftime(DATE_FORMAT)}\n")
+        file = open(request, "x", encoding="utf-8")
     except FileExistsError:
         print(f"{request} is already there: a catch-up is asked or runs, nothing changed. Follow it in the container's log (docker logs), remove the file to cancel it.", file=sys.stderr)
         return 0
     except OSError as error:
         print(f"cannot leave the request {request}: {error}", file=sys.stderr)
+        return 1
+    try:
+        with file:
+            file.write(f"catch-up asked {datetime.datetime.now(datetime.timezone.utc).strftime(DATE_FORMAT)}\n")
+    except OSError as error:
+        message = f"cannot leave the request {request}: {error}"
+        # The file is there, and its presence alone asks for the catch-up
+        try:
+            os.remove(request)
+        except FileNotFoundError:
+            pass
+        except OSError as removal:
+            message += f". It may be there all the same, since it could not be removed ({removal}), and a catch-up would then run: remove it by hand (docker exec lidarr rm {request})"
+        print(message, file=sys.stderr)
         return 1
     print(
         f"Catch-up asked ({request}): the loop carries it out at its next pass, within {settings.interval:g} seconds, and writes the files that cleanup lists. "

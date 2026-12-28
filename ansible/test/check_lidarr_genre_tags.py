@@ -5,6 +5,7 @@
 #   check_lidarr_genre_tags.py serve <data.json> <Lidarr's port> <Navidrome's port> <file that gets one line a scan asked>
 # where data.json holds {"tags": [...], "history": [...], "trackfiles": [...]} as Lidarr's API gives them. The artists it answers are those of the track files and of the tags, and one more that has no file.
 
+import contextlib
 import datetime
 import hashlib
 import http.server
@@ -269,6 +270,10 @@ class Case:
 
     def run(self):
         """One pass. Returns what it logged."""
+        # Time passes between two passes: what an earlier one wrote is settled by now
+        for path in set(self.written):
+            if os.path.exists(path) and time.time() - os.stat(path).st_mtime < 60:
+                self.age(path, 600)
         stderr, sys.stderr = sys.stderr, io.StringIO()
         raised = None
         try:
@@ -370,6 +375,8 @@ def fake_write(path, genres):
         raise action
     current.written.append(path)
     current.genres[path] = list(genres)
+    # As a real write does: the file is then one modified just now
+    os.utime(path)
     if action:
         action()
 
@@ -1265,6 +1272,35 @@ try:
     expect_equal(log, "", "the log of the pass after")
     case.expect_written(first, second)
 
+    case = Case("a state that cannot be written at the end of the pass, or before a write, keeps the request of a catch-up: the walk is done again at the next pass")
+    case.first_pass()
+    broken = case.file(1, 10, "1.flac", OSError("Input/output error"))
+    ask(case)
+    real_save = genre_tags.save_state
+
+    def full_disk(path, state):
+        raise OSError(28, "No space left on device")
+
+    genre_tags.save_state = full_disk
+    try:
+        case.run()
+        case.expect_logged("catch-up: done, 2 artist(s), 1 file(s) read: 0 written, 1 failed, 0 waiting")
+        case.expect_logged(f"cannot write {case.state_file}: ")
+        expect(case.request.exists(), "the request should be kept when the final save fails")
+        expect_equal(case.state()["retry_albums"], [], "the albums to try again, on disk")
+        case.genres[broken] = ["Rock;Pop"]
+        case.run()
+        case.expect_logged(f"cannot write {case.state_file}, the pass ends there")
+        expect(case.request.exists(), "the request should be kept when the save before a write fails")
+    finally:
+        genre_tags.save_state = real_save
+    case.genres[broken] = OSError("Input/output error")
+    fakes.calls.clear()
+    case.run()
+    expect_equal(catch_up_calls(), ["artist", "trackfile?artistId=1", f"trackfile?artistId={IDLE_ARTIST}"], "the walk, done again")
+    expect_equal(case.state()["retry_albums"], [{"artistId": 1, "albumId": 10}], "the albums to try again, saved")
+    expect(not case.request.exists(), "the request should be removed, once the state is saved")
+
     case = Case("a request the loop cannot remove is said, and nothing else changes")
     case.first_pass()
     path = case.file(1, 10, "1.flac", ["Rock;Pop"])
@@ -1356,6 +1392,39 @@ try:
     expect_equal((case.request.read_bytes(), case.request.stat().st_mtime), before, "the request, after a second call")
     status, output, errors = script(case, "cleanup", "--write", apart=True, CLEANUP_REQUEST=str(case.folder / "nowhere" / "genre-tags.cleanup"), **navidrome)
     expect(status == 1 and "nowhere" in errors, f"a request that cannot be left should be said, status 1: {status}, {errors!r}")
+
+    case = Case("cleanup --write, a request created and then not written: it is removed; one that cannot be removed is said, with how to remove it")
+
+    def unwritten(path, *arguments, **options):
+        file = open(path, *arguments, **options)
+
+        def write(text):
+            raise OSError(28, "No space left on device")
+
+        file.write = write
+        return file
+
+    def kept(path):
+        raise PermissionError("Permission denied")
+
+    def ask_unwritten():
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            status = genre_tags.request_cleanup(case.passes.settings)
+        return status, errors.getvalue()
+
+    real_remove = os.remove
+    genre_tags.open = unwritten
+    try:
+        status, errors = ask_unwritten()
+        expect_equal((status, case.request.exists()), (1, False), "the status, and whether a request is left")
+        expect("cannot leave the request" in errors and "No space left" in errors, f"stderr should say why: {errors!r}")
+        os.remove = kept
+        status, errors = ask_unwritten()
+        expect_equal((status, case.request.exists()), (1, True), "the status, and whether a request is left, when it cannot be removed")
+        expect("may be there" in errors and f"docker exec lidarr rm {case.request}" in errors, f"stderr should say the request may be there and how to remove it: {errors!r}")
+    finally:
+        os.remove = real_remove
+        del genre_tags.open
 
     case = Case("the script, once: a request left by cleanup --write is carried out and removed")
     script(case, "cleanup", "--write", **navidrome)

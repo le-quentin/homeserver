@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks the genre pass of Lidarr (playbooks/apps/lidarr/genre-tags.py) in the image its Dockerfile builds, in two parts.
 # First on real files: the python and the mutagen of that image write the genres of throwaway files of every format handled, and nothing else of them (the other tags, the embedded cover, the version of an ID3 tag, the audio), and put right the form of the genres of files that hold real values (several genres joined by ";", genre numbers), with the names the image's mutagen gives; and the catch-up on the same real values: cleanup lists them and writes nothing, a request left by cleanup --write and one pass write them as the pass above did, byte for byte, and the list is then empty. The files are made with the ffmpeg and the mutagen of the beets image (Lidarr's has no ffmpeg); Lidarr and Navidrome are the fakes of check_lidarr_genre_tags.py, run in the same container as the pass.
-# Then the container as the deployment starts it (genre-tags.service as a custom service of the image, a real Lidarr on an empty /config): the service is taken and runs the pass as abc, the pass accepts the real answers of Lidarr's API, a request of a catch-up left through docker exec, as root, is taken and removed by the loop, a stop takes a few seconds and exits 0; and the same files on the official image, which has no python: the service says so once and Lidarr runs.
+# Then the container as the deployment starts it (genre-tags.service as a custom service of the image, a real Lidarr on an empty /config): the service is taken and runs the pass as abc, the pass accepts the real answers of Lidarr's API, a request of a catch-up left through docker exec, as abc as documented and then as root (docker's default, the worst case), is taken and removed by the loop, a stop takes a few seconds and exits 0; and the same files on the official image, which has no python: the service says so once and Lidarr runs.
 # Needs docker and the internet (it pulls the two images when they are missing, and the build downloads py3-mutagen from Alpine's mirrors): this is why it is not in run_all.sh. Run it by hand after changing genre-tags.py's three functions that need mutagen (read_genres, write_genres, genre_names) or the form rule (clean), the catch-up, genre-tags.service, the Dockerfile or the image's version. It builds the image under a throwaway tag and removes it at its end, with the one container it starts.
 
 CHECK_IMAGE="homelab-lidarr-check"
@@ -692,6 +692,22 @@ stop_lidarr() {
   docker rm -f "$CONTAINER" > /dev/null 2>&1
 }
 
+# Usage: carried_out <requests left so far>: the loop takes the request at its next pass, says when the catch-up starts and ends, and removes it; the passes go on, and have logged these catch-ups and nothing else
+carried_out() {
+  tries=0
+  until container_log caught && [ "$(pass_lines caught | grep -c 'catch-up: done')" -ge "$1" ] && [ ! -e "$REQUEST" ]; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 60 ] || { fail "the loop should carry the catch-up out and remove the request: $(pass_lines caught | tr '\n' ';') $(ls -ln "$REQUEST" 2>&1)"; break; }
+    sleep 0.5
+  done
+  wait_for_passes "$STATE" || fail "passes should go on after the catch-up: $(cat "$STATE" 2>&1)"
+  container_log caught
+  [ "$(pass_lines caught | grep -c 'catch-up: starts, 0 artist(s)$')" -eq "$1" ] || fail "the catch-up should start once a request: $(pass_lines caught | tr '\n' ';')"
+  [ "$(pass_lines caught | grep -c 'catch-up: done, 0 artist(s), 0 file(s) read: 0 written, 0 failed, 0 waiting$')" -eq "$1" ] || fail "the catch-up should end once a request: $(pass_lines caught | tr '\n' ';')"
+  [ "$(pass_lines caught | wc -l)" -eq $((2 * $1)) ] || fail "the passes should log the catch-ups and nothing else: $(pass_lines caught | tr '\n' ';')"
+  [ ! -e "$REQUEST" ] || fail "the request should stay removed"
+}
+
 echo "== ID3 notations and a line break: an import of an artist with no tag"
 {
   echo '{"tags": [], "history": [{"id": 1, "date": "2026-01-01T00:00:00Z", "eventType": "trackFileImported", "artistId": 5, "albumId": 50}], "trackfiles": ['
@@ -751,30 +767,24 @@ if start_lidarr "$CHECK_IMAGE" container; then
   ! grep -q -e 'not owned by root' -e 'write permissions for others' "$WORK/out/started.log" || fail "the image should not warn about the service file, owned by root and mode 0755"
   # The real answers of tag/detail and history/since are accepted: a pass with nothing to do logs nothing
   [ -z "$(pass_lines started)" ] || fail "the passes should log nothing, got: $(pass_lines started | head -n 5 | tr '\n' ';')"
-  # The catch-up, asked as on the host: docker exec runs as root, the loop as abc. The list first, against the real answer of Lidarr for its artists (it has none)
+  # The catch-up, asked as on the host, with the documented commands: as abc, the user of the loop. The list first, against the real answer of Lidarr for its artists (it has none)
   REQUEST="$WORK/container/config/genre-tags.cleanup"
-  [ "$(docker exec "$CONTAINER" id -u 2>&1)" = 0 ] || fail "docker exec should run as root in the container, as on the host: $(docker exec "$CONTAINER" id -u 2>&1)"
-  listed="$(docker exec "$CONTAINER" python3 /genre-tags/genre-tags.py cleanup 2> "$WORK/out/container-list.log")" \
+  [ "$(docker exec -u abc "$CONTAINER" id -un 2>&1)" = abc ] || fail "docker exec -u abc should run as abc in the container: $(docker exec -u abc "$CONTAINER" id -un 2>&1)"
+  listed="$(docker exec -u abc "$CONTAINER" python3 /genre-tags/genre-tags.py cleanup 2> "$WORK/out/container-list.log")" \
     || fail "cleanup should end with status 0 against the real Lidarr: $(tail -n 3 "$WORK/out/container-list.log")"
   [ -z "$listed" ] || fail "the list of an empty Lidarr should be empty: $listed"
   grep -qF '0 artist(s), 0 file(s) read: 0 to write, 0 skipped, 0 failed' "$WORK/out/container-list.log" || fail "cleanup should say its counts on stderr: $(cat "$WORK/out/container-list.log")"
   [ ! -e "$REQUEST" ] || fail "cleanup should leave no request"
-  docker exec "$CONTAINER" python3 /genre-tags/genre-tags.py cleanup --write > "$WORK/out/container-ask.log" 2>&1 \
+  docker exec -u abc "$CONTAINER" python3 /genre-tags/genre-tags.py cleanup --write > "$WORK/out/container-ask.log" 2>&1 \
     || fail "cleanup --write should end with status 0 in the container: $(tail -n 3 "$WORK/out/container-ask.log")"
   grep -qF 'Catch-up asked (/config/genre-tags.cleanup)' "$WORK/out/container-ask.log" || fail "cleanup --write should say the request is left: $(cat "$WORK/out/container-ask.log")"
-  # The loop takes the request at its next pass, says when the catch-up starts and ends, and removes the request though root left it
-  tries=0
-  until container_log caught && pass_lines caught | grep -q 'catch-up: done' && [ ! -e "$REQUEST" ]; do
-    tries=$((tries + 1))
-    [ "$tries" -lt 60 ] || { fail "the loop should carry the catch-up out and remove the request: $(pass_lines caught | tr '\n' ';') $(ls -ln "$REQUEST" 2>&1)"; break; }
-    sleep 0.5
-  done
-  wait_for_passes "$STATE" || fail "passes should go on after the catch-up: $(cat "$STATE" 2>&1)"
-  container_log caught
-  [ "$(pass_lines caught | grep -c 'catch-up: starts, 0 artist(s)$')" -eq 1 ] || fail "the catch-up should start once: $(pass_lines caught | tr '\n' ';')"
-  [ "$(pass_lines caught | grep -c 'catch-up: done, 0 artist(s), 0 file(s) read: 0 written, 0 failed, 0 waiting$')" -eq 1 ] || fail "the catch-up should end once: $(pass_lines caught | tr '\n' ';')"
-  [ "$(pass_lines caught | wc -l)" -eq 2 ] || fail "the passes should log the catch-up and nothing else: $(pass_lines caught | tr '\n' ';')"
-  [ ! -e "$REQUEST" ] || fail "the request should stay removed"
+  carried_out 1
+  # The worst case: a request left by root, docker's default, which the loop removes though it is not its own
+  [ "$(docker exec "$CONTAINER" id -u 2>&1)" = 0 ] || fail "docker exec should run as root by default in the container: $(docker exec "$CONTAINER" id -u 2>&1)"
+  docker exec "$CONTAINER" python3 /genre-tags/genre-tags.py cleanup --write > "$WORK/out/container-ask-root.log" 2>&1 \
+    || fail "cleanup --write should end with status 0 as root: $(tail -n 3 "$WORK/out/container-ask-root.log")"
+  grep -qF 'Catch-up asked (/config/genre-tags.cleanup)' "$WORK/out/container-ask-root.log" || fail "cleanup --write as root should say the request is left: $(cat "$WORK/out/container-ask-root.log")"
+  carried_out 2
   # That silence is not a log that goes nowhere: a state the pass cannot read is said in the container's output
   echo 'not a state' > "$STATE"
   tries=0
