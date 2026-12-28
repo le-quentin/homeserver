@@ -1,8 +1,8 @@
 #!/bin/sh
 # Checks the genre pass of Lidarr (playbooks/apps/lidarr/genre-tags.py) in the image its Dockerfile builds, in two parts.
-# First on real files: the python and the mutagen of that image write the genres of throwaway files of every format handled, and nothing else of them (the other tags, the embedded cover, the version of an ID3 tag, the audio). The files are made with the ffmpeg and the mutagen of the beets image (Lidarr's has no ffmpeg); Lidarr and Navidrome are the fakes of check_lidarr_genre_tags.py, run in the same container as the pass.
+# First on real files: the python and the mutagen of that image write the genres of throwaway files of every format handled, and nothing else of them (the other tags, the embedded cover, the version of an ID3 tag, the audio), and put right the form of the genres of files that hold real values (several genres joined by ";", genre numbers), with the names the image's mutagen gives. The files are made with the ffmpeg and the mutagen of the beets image (Lidarr's has no ffmpeg); Lidarr and Navidrome are the fakes of check_lidarr_genre_tags.py, run in the same container as the pass.
 # Then the container as the deployment starts it (genre-tags.service as a custom service of the image, a real Lidarr on an empty /config): the service is taken and runs the pass as abc, the pass accepts the real answers of Lidarr's API, a stop takes a few seconds and exits 0; and the same files on the official image, which has no python: the service says so once and Lidarr runs.
-# Needs docker and the internet (it pulls the two images when they are missing, and the build downloads py3-mutagen from Alpine's mirrors): this is why it is not in run_all.sh. Run it by hand after changing genre-tags.py's two functions that touch the files, genre-tags.service, the Dockerfile or the image's version. It builds the image under a throwaway tag and removes it at its end, with the one container it starts.
+# Needs docker and the internet (it pulls the two images when they are missing, and the build downloads py3-mutagen from Alpine's mirrors): this is why it is not in run_all.sh. Run it by hand after changing genre-tags.py's three functions that need mutagen (read_genres, write_genres, genre_names) or the form rule (clean), genre-tags.service, the Dockerfile or the image's version. It builds the image under a throwaway tag and removes it at its end, with the one container it starts.
 
 CHECK_IMAGE="homelab-lidarr-check"
 TOOLS_IMAGE="lscr.io/linuxserver/beets:2.15.0-ls366"
@@ -19,7 +19,10 @@ failures=0
 fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
 
 ODD="music/Other/Album"
-mkdir -p "$WORK/config" "$WORK/$ALBUM" "$WORK/$ODD" "$WORK/out"
+# The files of the form rule: those of an artist with no tag, and those of a tagged one
+FORM="music/Plain/Album"
+FORMTAGGED="music/Tagged/Album"
+mkdir -p "$WORK/config" "$WORK/$ALBUM" "$WORK/$ODD" "$WORK/$FORM" "$WORK/$FORMTAGGED" "$WORK/out"
 
 echo "== building the image"
 docker build -q -t "$CHECK_IMAGE" - < "$LIDARR_DIR/Dockerfile" > "$WORK/out/build" 2>&1 \
@@ -42,6 +45,7 @@ echo "== the image: $(in_check "python3 -c 'import sys, mutagen; print(\"python\
 # What ffmpeg cannot write: several genres as separate values, a cover in an Ogg file, an ID3v2.2 tag, an ID3v2 tag beside an ID3v1 tag that says something else, a numeric genre atom in an M4A (an MP3 with an ID3v1 tag alone, ffmpeg can)
 cat > "$WORK/out/make.py" <<'EOF'
 import base64
+import shutil
 import sys
 
 from mutagen.apev2 import APEv2
@@ -138,6 +142,39 @@ data[start:start + 4] = b"gnre"
 data[start + 12:start + 16] = b"\x00\x00\x00\x00"
 data[start + 20:start + 22] = b"\x00\x12"
 open(path, "wb").write(data)
+
+# The form of the genres, on the real values of the table of docs/work/genre-form-cleanup/notes.md: for an artist with no tag (form), and for one tagged OST and Soundtrack (tagged). A row that names no format is an MP3, as ID3v2.3 and as ID3v2.4. Each file is a copy of one above, with its tags and its cover
+form, tagged = sys.argv[3], sys.argv[4]
+
+def mp3s(target, name, genres):
+    for version in (3, 4):
+        copy = f"{target}/{name}2{version}.mp3"
+        shutil.copy(f"{folder}/v2{version}.mp3", copy)
+        audio = MP3(copy, translate=False)
+        audio.tags.setall("TCON", [TCON(encoding=1 if version == 3 else 3, text=genres)])
+        audio.save(v1=1, v2_version=version, v23_sep=None)
+
+mp3s(form, "row1-", ["Arena Rock;Art Rock;1;Glam Rock;79;13;Pop Rock;92;17;Music Hall;Baroque Pop"])
+mp3s(form, "row2-", ["(137)(9)(17)Speed Metal;144"])
+mp3s(form, "row3-", ["(40)Art Rock;17"])
+mp3s(form, "row4-", ["(26)Art Rock;1;3;8;13;Pop Rock;67;Psychedelic Pop;93;17;Art Pop;Progressive Pop;32;Merseybeat"])
+mp3s(tagged, "joined-", ["Electronic;Metal;Rock", "OST", "Soundtrack"])
+mp3s(tagged, "right-", ["Classical", "OST", "Soundtrack"])
+mp3s(form, "case-", ["Rock; rock ;;Hip Hop/Rap", "ROCK"])
+mp3s(form, "unknown-", ["Rock;250"])
+# Not a row of the table: a frame that holds a number between brackets alone
+mp3s(form, "bare-", ["(17)"])
+for name, genres in (("folk.flac", ["Contemporary Folk;Folk Rock;Progressive Folk;Progressive Rock;Rock"]), ("live.flac", ["(Live);17;CR"])):
+    shutil.copy(f"{folder}/flac.flac", f"{form}/{name}")
+    audio = FLAC(f"{form}/{name}")
+    audio["genre"] = genres
+    audio.save()
+shutil.copy(f"{folder}/m4a.m4a", f"{form}/glam.m4a")
+audio = MP4(f"{form}/glam.m4a")
+audio["\xa9gen"] = ["Glam Rock;Rock"]
+audio.save()
+# The numeric genre atom, for an artist with no genre
+shutil.copy(path, f"{form}/gnre.m4a")
 EOF
 
 # Reads the files straight with mutagen, one "<file><tab><line>" a line: the version of an ID3 tag, every tag (a long value, such as a cover, as its md5), and on lines that start with GENRE what the pass may change
@@ -210,12 +247,12 @@ in_tools "
   $SILENCE $TAGS -c:a libopus -b:a 64k opus.opus &&
   $SILENCE $TAGS wav.wav &&
   $SILENCE $TAGS /$ODD/flac.flac &&
-  python3 /out/make.py /$ALBUM /$ODD
+  python3 /out/make.py /$ALBUM /$ODD /$FORM /$FORMTAGGED
 " || fail "could not generate the files"
 
-# Usage: audio_md5 <name of the run>: the md5 of the decoded audio of each file, by ffmpeg
+# Usage: audio_md5 <name of the run> [folder, default the album]: the md5 of the decoded audio of each file, by ffmpeg
 audio_md5() {
-  in_tools "cd /$ALBUM && for file in *; do echo \"\$file \$(ffmpeg -loglevel error -i \"\$file\" -map 0:a -f md5 -)\"; done" > "$WORK/out/$1.audio" 2>&1
+  in_tools "cd /${2:-$ALBUM} && for file in *; do echo \"\$file \$(ffmpeg -loglevel error -i \"\$file\" -map 0:a -f md5 -)\"; done" > "$WORK/out/$1.audio" 2>&1
 }
 # Usage: dump <name of the run> [folder, default the album]: what mutagen reads of each file, in the image built
 dump() { in_check "python3 /out/dump.py /${2:-$ALBUM}/*" > "$WORK/out/$1.tags" 2>&1 || fail "could not read the files ($1): $(tail -n 3 "$WORK/out/$1.tags")"; }
@@ -314,7 +351,7 @@ expect_line after v24v1.mp3 "VERSION 2.4.0"
 # The genres of an ID3 tag are separate values of its frame, in v2.3 as in v2.4
 expect_line after v24.mp3 "GENRE FRAME text=['Rock', 'Soundtrack', 'OST'] encoding=3"
 expect_line after v23.mp3 "GENRE FRAME text=['Rock', 'Soundtrack', 'OST'] encoding=1"
-# A string joined by "/" is one genre for mutagen, and is not split: both genres are added beside it
+# A string joined by "/" is one genre, never cut at "/": both genres are added beside it
 expect_line after v23-joined.mp3 "GENRES Rock/soundtrack|OST|Soundtrack"
 # The tagless MP3 gets a v2.4 tag that holds the genre only
 expect_line after notag.mp3 "VERSION 2.4.0"
@@ -371,18 +408,120 @@ echo "== another artist: genres an ID3 genre frame does not read back as themsel
 rm -f "$WORK/config/genre-tags.json"
 genre_pass odd1 odd
 dump odd "$ODD"
-# A FLAC holds them all; an MP3 gets the others only, and keeps its empty value
-expect_line odd flac.flac "GENRES Rock|80|CR|OST|RX"
+# A FLAC holds them all but the number, which would be turned into its name; an MP3 gets the others only, and loses its empty value
+expect_line odd flac.flac "GENRES Rock|CR|OST|RX"
 expect_line odd numeric.mp3 "GENRES Rock|OST"
-expect_line odd empty23.mp3 "GENRE FRAME text=['Rock', '', 'Pop', 'OST'] encoding=1"
-expect_line odd empty24.mp3 "GENRE FRAME text=['Rock', '', 'Pop', 'OST'] encoding=3"
+expect_line odd empty23.mp3 "GENRE FRAME text=['Rock', 'Pop', 'OST'] encoding=1"
+expect_line odd empty24.mp3 "GENRE FRAME text=['Rock', 'Pop', 'OST'] encoding=3"
 expect_logged odd1 "1 artist(s), 0 album(s): 4 file(s) written, 0 failed, 0 waiting"
 for genre in 80 CR RX; do expect_logged odd1 " $genre: an MP3 genre frame cannot hold this genre"; done
+expect_logged odd1 " 80: a genre number is turned into the genre's name, it is not written to the files that are not MP3"
 rm -f "$WORK/config/genre-tags.json"
 (cd "$WORK/$ODD" && md5sum ./*) > "$WORK/out/before.md5"
 genre_pass odd2 odd
 (cd "$WORK/$ODD" && md5sum ./*) > "$WORK/out/after.md5"
 cmp -s "$WORK/out/before.md5" "$WORK/out/after.md5" || fail "a second pass should change none of these files: $(diff "$WORK/out/before.md5" "$WORK/out/after.md5" | tr '\n' ';')"
+
+echo "== the form of the genres: an import of an artist with no tag, and a tagged artist, on the real values"
+# Artist 3 has no tag: its album is reached through a history record, which a state makes new (a first pass handles no record). Artist 4 is tagged OST and Soundtrack
+{
+  echo '{"tags": [{"id": 1, "label": "genre-soundtrack", "artistIds": [4]}, {"id": 2, "label": "genre-_ost", "artistIds": [4]}],'
+  echo ' "history": [{"id": 1, "date": "2026-01-01T00:00:00Z", "eventType": "trackFileImported", "artistId": 3, "albumId": 30}], "trackfiles": ['
+  number=0
+  for file in "$WORK/$FORM"/* "$WORK/$FORMTAGGED"/*; do
+    [ "$number" -eq 0 ] || echo ','
+    number=$((number + 1))
+    case "$file" in
+      "$WORK/$FORM"/*) printf '  {"id": %s, "artistId": 3, "albumId": 30, "path": "/%s/%s"}' "$number" "$FORM" "${file##*/}" ;;
+      *) printf '  {"id": %s, "artistId": 4, "albumId": 40, "path": "/%s/%s"}' "$number" "$FORMTAGGED" "${file##*/}" ;;
+    esac
+  done
+  echo ']}'
+} > "$WORK/out/form.json"
+form_state() { echo '{"version": 1, "history": {"since": "2026-01-01T00:00:00Z", "last_id": 0}, "artists": {}, "retry_albums": [], "writing": null}' > "$WORK/config/genre-tags.json"; }
+# Usage: expect_frame <name of the run> <name of the two MP3s, without their version> <the text of their genre frame, as python shows a list>
+expect_frame() {
+  expect_line "$1" "${2}23.mp3" "GENRE FRAME text=$3 encoding=1"
+  expect_line "$1" "${2}24.mp3" "GENRE FRAME text=$3 encoding=3"
+}
+audio_md5 form-before "$FORM"
+audio_md5 tagged-before "$FORMTAGGED"
+dump form-before "$FORM"
+dump tagged-before "$FORMTAGGED"
+# The values before, as the table gives them
+expect_frame form-before row1- "['Arena Rock;Art Rock;1;Glam Rock;79;13;Pop Rock;92;17;Music Hall;Baroque Pop']"
+expect_frame form-before row2- "['(137)(9)(17)Speed Metal;144']"
+expect_frame form-before row3- "['(40)Art Rock;17']"
+expect_frame form-before row4- "['(26)Art Rock;1;3;8;13;Pop Rock;67;Psychedelic Pop;93;17;Art Pop;Progressive Pop;32;Merseybeat']"
+expect_frame tagged-before joined- "['Electronic;Metal;Rock', 'OST', 'Soundtrack']"
+expect_frame tagged-before right- "['Classical', 'OST', 'Soundtrack']"
+expect_frame form-before case- "['Rock; rock ;;Hip Hop/Rap', 'ROCK']"
+expect_frame form-before unknown- "['Rock;250']"
+expect_frame form-before bare- "['(17)']"
+expect_line form-before folk.flac "GENRES Contemporary Folk;Folk Rock;Progressive Folk;Progressive Rock;Rock"
+expect_line form-before live.flac "GENRES (Live);17;CR"
+expect_line form-before glam.m4a "GENRES Glam Rock;Rock"
+expect_line form-before gnre.m4a "GENRES Rock"
+expect_line form-before gnre.m4a "GENRE ATOMS gnre=1 text=0"
+expect_line form-before row1-23.mp3 "VERSION 2.3.0"
+expect_line form-before row1-24.mp3 "VERSION 2.4.0"
+(cd "$WORK/music" && md5sum Plain/Album/* Tagged/Album/*) > "$WORK/out/form-before.md5"
+form_state
+genre_pass form1 form
+audio_md5 form-after "$FORM"
+audio_md5 tagged-after "$FORMTAGGED"
+dump form-after "$FORM"
+dump tagged-after "$FORMTAGGED"
+(cd "$WORK/music" && md5sum Plain/Album/* Tagged/Album/*) > "$WORK/out/form-after.md5"
+# The values after, as the table gives them, to the letter: a row that differs is put to the user, never adjusted
+expect_frame form-after row1- "['Arena Rock', 'Art Rock', 'Classic Rock', 'Glam Rock', 'Hard Rock', 'Pop', 'Pop Rock', 'Progressive Rock', 'Rock', 'Music Hall', 'Baroque Pop']"
+expect_frame form-after row2- "['Heavy Metal', 'Metal', 'Rock', 'Speed Metal', 'Thrash Metal']"
+expect_frame form-after row3- "['Alt. Rock', 'Art Rock', 'Rock']"
+expect_frame form-after row4- "['Ambient', 'Art Rock', 'Classic Rock', 'Dance', 'Jazz', 'Pop', 'Pop Rock', 'Psychedelic', 'Psychedelic Pop', 'Psychedelic Rock', 'Rock', 'Art Pop', 'Progressive Pop', 'Classical', 'Merseybeat']"
+expect_frame tagged-after joined- "['Electronic', 'Metal', 'Rock', 'OST', 'Soundtrack']"
+# Unchanged, not written
+expect_frame tagged-after right- "['Classical', 'OST', 'Soundtrack']"
+expect_frame form-after case- "['Rock', 'Hip Hop/Rap']"
+# A number mutagen does not know is kept as it is, and logged
+expect_frame form-after unknown- "['Rock', '250']"
+expect_logged form1 "'250' holds a genre number mutagen does not know, it is kept as it is"
+expect_line form-after folk.flac "GENRES Contemporary Folk|Folk Rock|Progressive Folk|Progressive Rock|Rock"
+# Outside an MP3 only a bare number is one: the brackets and the reference stay
+expect_line form-after live.flac "GENRES (Live)|Rock|CR"
+expect_line form-after glam.m4a "GENRES Glam Rock|Rock"
+# A frame that holds a number between brackets alone is written as its name
+expect_frame form-after bare- "['Rock']"
+# A numeric genre atom, for an artist with no genre: nothing of its genres changes, the file is not written
+expect_line form-after gnre.m4a "GENRES Rock"
+expect_line form-after gnre.m4a "GENRE ATOMS gnre=1 text=0"
+for file in Plain/Album/gnre.m4a Tagged/Album/right-23.mp3 Tagged/Album/right-24.mp3; do
+  [ -n "$(grep -F "$file" "$WORK/out/form-before.md5")" ] && [ "$(grep -F "$file" "$WORK/out/form-before.md5")" = "$(grep -F "$file" "$WORK/out/form-after.md5")" ] \
+    || fail "$file should not be written, byte for byte"
+done
+# Every other tag, the cover, the version of each ID3 tag, and the audio
+for run in form tagged; do
+  others "$run-before" > "$WORK/out/before.others"
+  others "$run-after" > "$WORK/out/after.others"
+  [ -s "$WORK/out/before.others" ] && cmp -s "$WORK/out/before.others" "$WORK/out/after.others" \
+    || fail "nothing but the genres should change ($run): $(diff "$WORK/out/before.others" "$WORK/out/after.others" | cut -c 1-400 | tr '\n' ';')"
+  cmp -s "$WORK/out/$run-before.audio" "$WORK/out/$run-after.audio" \
+    || fail "the audio should not change ($run): $(diff "$WORK/out/$run-before.audio" "$WORK/out/$run-after.audio" | tr '\n' ';')"
+done
+[ "$(wc -l < "$WORK/out/form-before.audio")" -eq 18 ] || fail "the audio of the 18 files of the artist with no tag should have been read: $(cat "$WORK/out/form-before.audio")"
+[ "$(wc -l < "$WORK/out/tagged-before.audio")" -eq 4 ] || fail "the audio of the 4 files of the tagged artist should have been read: $(cat "$WORK/out/tagged-before.audio")"
+# 17 of the 18 files of the album imported, 2 of the 4 of the tagged artist
+expect_logged form1 "1 artist(s), 1 album(s): 19 file(s) written, 0 failed, 0 waiting"
+[ "$(wc -l < "$WORK/out/form1.log")" -eq 2 ] || fail "the pass should log 2 lines"
+[ "$(wc -l < "$WORK/out/form1.scans")" -eq 1 ] || fail "the pass should ask for one scan"
+# A second pass that handles the same record and the same artist again: every file is read, none is written
+form_state
+genre_pass form2 form
+(cd "$WORK/music" && md5sum Plain/Album/* Tagged/Album/*) > "$WORK/out/form-again.md5"
+cmp -s "$WORK/out/form-after.md5" "$WORK/out/form-again.md5" || fail "a second pass should change none of these files: $(diff "$WORK/out/form-after.md5" "$WORK/out/form-again.md5" | tr '\n' ';')"
+expect_logged form2 "'250' holds a genre number mutagen does not know, it is kept as it is"
+[ "$(wc -l < "$WORK/out/form2.log")" -eq 1 ] || fail "the second pass should log the number it does not know, and nothing else"
+[ "$(wc -l < "$WORK/out/form2.scans")" -eq 0 ] || fail "the second pass should ask for no scan"
+grep -q '"last_id": 1' "$WORK/config/genre-tags.json" || fail "the second pass should have handled the record: $(cat "$WORK/config/genre-tags.json" 2>&1)"
 
 # The second part: the container itself, as the deployment starts it, with a real Lidarr on an empty /config.
 # Usage: start_lidarr <image> <name of the run>: the two files of the pass, its three variables, an empty folder as /config and one as /music, the current user as PUID/PGID so that the folders can be removed afterwards; waits until Lidarr answers. The first pass starts after 20 seconds, when Lidarr answers (it did after 3 seconds when this was written), then one every 2 seconds.
@@ -483,12 +622,13 @@ fi
 docker rm -f "$CONTAINER" > /dev/null 2>&1
 
 if [ "$failures" -gt 0 ]; then
-  for run in pass1 pass2 odd1 odd2; do echo "-- the log of $run"; sed 's/^/    /' "$WORK/out/$run.log"; done
+  for run in pass1 pass2 odd1 odd2 form1 form2; do echo "-- the log of $run"; sed 's/^/    /' "$WORK/out/$run.log"; done
   for run in started container wayback; do
     [ ! -e "$WORK/out/$run.log" ] || { echo "-- the container's output, $run, without Lidarr's own lines"; grep -v '^\[' "$WORK/out/$run.log" | grep -e genre-tags -e custom -e '^[0-9]' | sed 's/^/    /'; }
   done
   echo "-- the files after the first pass"; grep -e GENRE -e VERSION -e TAGS -e TYPE "$WORK/out/after.tags" | sed 's/^/    /'
   grep -e GENRE "$WORK/out/odd.tags" | sed 's/^/    /'
+  echo "-- the files of the form rule, after their pass"; cat "$WORK/out/form-after.tags" "$WORK/out/tagged-after.tags" 2> /dev/null | grep -e GENRE -e VERSION | sed 's/^/    /'
   echo "$failures failure(s)"
   exit 1
 fi

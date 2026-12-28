@@ -1,6 +1,6 @@
 # Genre form cleanup
 
-Status: not started. Reviewed: 2026-12-28, a858cd467180
+Status: phase 1 done, phase 2 not started. Reviewed: 2026-12-28, a858cd467180
 
 ## Why
 
@@ -75,6 +75,8 @@ Docs: `ansible/playbooks/apps/lidarr/README.md`: "What runs" (the bullet "The ge
 Done when: from `ansible/`, `python3 test/check_lidarr_genre_tags.py` passes; `sh test/check_lidarr_genre_tags_image.sh` passes (docker and the internet; if docker cannot run here, say so in the report and leave the phase not done); every row of the notes' table is a case of both checks with the table's result; the README and the decision say what the pass does.
 
 By hand: nothing in this phase.
+
+> Done as planned, with these differences: `genre_names` answers nothing (`None`), not the piece itself, for a number mutagen does not know, and `clean` keeps the piece and gives it back in a list (`clean(values, kind, unknown=None)`), so that the pass logs it once, with the first file that holds it; a name mutagen gives is trimmed like a piece (`(17) Rock` gives `Rock` once, not `Rock` and ` Rock`); a genre field left with nothing (empty pieces only, and an artist with no genre) is not written, what mutagen does of an empty field in each format not having been tried; a genre of an artist that is a number mutagen does not know (`genre-250`) is now written to MP3 files, as the rule leaves it as it is; the image check also compares the other tags, the cover, the versions and the audio of the table's files, and its `audio_md5` takes a folder; in the README's Operating, "nothing touches an artist until it carries a tag" became "nothing touches the files an artist already has" (the rest of that bullet is phase 2's).
 
 ## Phase 2: the catch-up
 

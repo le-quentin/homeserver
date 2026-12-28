@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Checks the genre pass of Lidarr (playbooks/apps/lidarr/genre-tags.py): the rule from a tag to a genre, which files a pass handles, what it keeps in its state, what it logs and when it asks Navidrome for a scan; and that the image the container runs is the one the playbook builds.
-# Runs on the controller only, with the standard library: Lidarr and Navidrome are fakes served on 127.0.0.1, and the files are faked too (the two functions that read and write the genres of a path are replaced, since mutagen is not on the controller): each is an empty real file, for its modification time. Real files are checked in the image, by check_lidarr_genre_tags_image.sh.
+# Checks the genre pass of Lidarr (playbooks/apps/lidarr/genre-tags.py): the rule from a tag to a genre, the form of the genres of a file (cut at ";", numbers named, duplicates removed), which files a pass handles, what it keeps in its state, what it logs and when it asks Navidrome for a scan; and that the image the container runs is the one the playbook builds.
+# Runs on the controller only, with the standard library: Lidarr and Navidrome are fakes served on 127.0.0.1, and the files are faked too (the two functions that read and write the genres of a path, and the one that names a genre number, are replaced, since mutagen is not on the controller): each is an empty real file, for its modification time. Real files are checked in the image, by check_lidarr_genre_tags_image.sh.
 # That check reuses the fakes of this file, in its container:
 #   check_lidarr_genre_tags.py serve <data.json> <Lidarr's port> <Navidrome's port> <file that gets one line a scan asked>
 # where data.json holds {"tags": [...], "history": [...], "trackfiles": [...]} as Lidarr's API gives them.
@@ -214,9 +214,8 @@ class Case:
         self.music = self.folder / "music"
         self.music.mkdir()
         self.state_file = self.folder / "genre-tags.json"
-        self.genres = {}  # path: its genres, or the exception that reading it raises
+        self.genres = {}  # path: the values of its genre field, or the exception that reading it raises
         self.on_write = {}  # path: what to call, or the exception to raise, when it is written
-        self.unholdable = {}  # path: the genres its format cannot hold, as an MP3's genre frame
         self.read = []
         self.written = []
         self.log = ""
@@ -299,12 +298,41 @@ class Case:
         expect_equal(log.count(text), times, f"the number of log lines with '{text}'")
 
 
-def fake_read(path, wanted):
+def fake_read(path):
+    """The values of the genre field of a faked file, and its kind, from its name."""
     current.read.append(path)
     genres = current.genres[path]
     if isinstance(genres, Exception):
         raise genres
-    return list(genres), [genre for genre in wanted if genre not in current.unholdable.get(path, ())]
+    return list(genres), {".mp3": "id3", ".m4a": "mp4"}.get(os.path.splitext(path)[1], "vorbis")
+
+
+# The genre numbers the fake knows: those of the cases below, with the names mutagen 1.47.0 gives them
+NUMBERS = {
+    1: "Classic Rock", 3: "Dance", 8: "Jazz", 9: "Metal", 13: "Pop", 17: "Rock", 26: "Ambient", 32: "Classical", 40: "Alt. Rock", 67: "Psychedelic",
+    79: "Hard Rock", 80: "Folk", 92: "Progressive Rock", 93: "Psychedelic Rock", 137: "Heavy Metal", 144: "Thrash Metal",
+}
+REFERENCES = {"CR": "Cover", "RX": "Remix"}
+
+
+def fake_names(piece, kind):
+    """What genre_names gives, without mutagen: a number alone in every kind; in an MP3 also the (n) prefixes and the CR and RX references. None for a number not known."""
+    if piece.isdigit():
+        return [NUMBERS[int(piece)]] if int(piece) in NUMBERS else None
+    if kind != "id3":
+        return [piece]
+    if piece in REFERENCES:
+        return [REFERENCES[piece]]
+    prefixes, rest = re.fullmatch(r"((?:\((?:[0-9]+|RX|CR)\))*)(.*)", piece).groups()
+    names = []
+    for reference in re.findall(r"\(([^)]*)\)", prefixes):
+        if reference in REFERENCES:
+            names.append(REFERENCES[reference])
+        elif int(reference) in NUMBERS:
+            names.append(NUMBERS[int(reference)])
+        else:
+            return None
+    return names + ([rest] if rest and rest not in names else [])
 
 
 def fake_write(path, genres):
@@ -319,6 +347,7 @@ def fake_write(path, genres):
 
 genre_tags.read_genres = fake_read
 genre_tags.write_genres = fake_write
+genre_tags.genre_names = fake_names
 WORK = tempfile.mkdtemp()
 
 try:
@@ -346,6 +375,34 @@ try:
         (["Rock"], [], ["Rock"]),
     ]:
         expect_equal(genre_tags.merge(genres, wanted), result, f"{genres} with {wanted}")
+
+    case = Case("the form of the genres: cut at every ';', numbers named, duplicates removed whatever the case, '/' and ',' never cut")
+    # Every row of the table of docs/work/genre-form-cleanup/notes.md, in an MP3 unless the row names a format. The same rows are handled on real files, with the real mutagen, by check_lidarr_genre_tags_image.sh
+    for kind, values, result in [
+        ("id3", ["Arena Rock;Art Rock;1;Glam Rock;79;13;Pop Rock;92;17;Music Hall;Baroque Pop"],
+         ["Arena Rock", "Art Rock", "Classic Rock", "Glam Rock", "Hard Rock", "Pop", "Pop Rock", "Progressive Rock", "Rock", "Music Hall", "Baroque Pop"]),
+        ("id3", ["(137)(9)(17)Speed Metal;144"], ["Heavy Metal", "Metal", "Rock", "Speed Metal", "Thrash Metal"]),
+        ("id3", ["(40)Art Rock;17"], ["Alt. Rock", "Art Rock", "Rock"]),
+        ("id3", ["(26)Art Rock;1;3;8;13;Pop Rock;67;Psychedelic Pop;93;17;Art Pop;Progressive Pop;32;Merseybeat"],
+         ["Ambient", "Art Rock", "Classic Rock", "Dance", "Jazz", "Pop", "Pop Rock", "Psychedelic", "Psychedelic Pop", "Psychedelic Rock", "Rock", "Art Pop", "Progressive Pop", "Classical", "Merseybeat"]),
+        ("id3", ["Electronic;Metal;Rock", "OST", "Soundtrack"], ["Electronic", "Metal", "Rock", "OST", "Soundtrack"]),
+        ("id3", ["Classical", "OST", "Soundtrack"], ["Classical", "OST", "Soundtrack"]),
+        ("vorbis", ["Contemporary Folk;Folk Rock;Progressive Folk;Progressive Rock;Rock"], ["Contemporary Folk", "Folk Rock", "Progressive Folk", "Progressive Rock", "Rock"]),
+        ("mp4", ["Glam Rock;Rock"], ["Glam Rock", "Rock"]),
+        ("id3", ["Rock; rock ;;Hip Hop/Rap", "ROCK"], ["Rock", "Hip Hop/Rap"]),
+        ("id3", ["Rock;250"], ["Rock", "250"]),
+        ("vorbis", ["(Live);17;CR"], ["(Live)", "Rock", "CR"]),
+    ]:
+        for other in ("id3", "vorbis", "mp4") if values[0][0] != "(" else (kind,):
+            unknown = []
+            expect_equal(genre_tags.clean(values, other, unknown), result, f"{values} in a file of kind {other}")
+            expect_equal(unknown, ["250"] if "Rock;250" in values else [], f"the numbers not known of {values}")
+            expect_equal(genre_tags.clean(result, other), result, f"{result} in a file of kind {other}, once clean")
+    for kind, values, result in [
+        ("id3", ["Rock", "", "Pop"], ["Rock", "Pop"]), ("id3", ["(17)"], ["Rock"]), ("id3", ["CR", "RX"], ["Cover", "Remix"]), ("mp4", ["(17)"], ["(17)"]),
+        ("id3", ["(300)Foo"], ["(300)Foo"]), ("vorbis", ["Hip Hop/Rap, Soul"], ["Hip Hop/Rap, Soul"]), ("vorbis", [], []), ("vorbis", [" ; "], []),
+    ]:
+        expect_equal(genre_tags.clean(values, kind), result, f"{values} in a file of kind {kind}")
 
     case = Case("the first pass sets the mark and handles no record")
     case.tag("genre-_ost", 1)
@@ -423,10 +480,11 @@ try:
     expect_equal(case.state()["artists"], {"1": ["genre-"]}, "the artists of the state")
     expect(not any(call.startswith("trackfile") for call in fakes.calls), f"no file list should be asked: {fakes.calls}")
 
-    case = Case("an import and a retag of a tagged artist write their album; an untagged artist or another event does not")
+    case = Case("an import and a retag write their album, with the genres of its artist or, for an untagged artist, for their form alone; another event does not")
     case.tag("genre-_ost", 1)
     files = {album: case.file(1, album, "1.flac", ["OST"]) for album in (10, 11, 12, 13)}
-    untagged = case.file(2, 20, "1.flac", ["Rock"])
+    untagged = case.file(2, 20, "1.flac", ["Electronic;Rock"])
+    unseen = case.file(2, 21, "1.flac", ["Electronic;Rock"])
     case.run()
     case.expect_written()
     for path in list(files.values()):
@@ -438,14 +496,65 @@ try:
     case.record(4, "grabbed", 1, 12)
     case.record(5, "downloadImported", 1, 13)
     case.record(6, "trackFileImported", 2, 20)
+    case.record(7, "grabbed", 2, 21)
     fakes.calls.clear()
     case.run()
-    case.expect_written(files[10], sibling, files[11])
-    expect_equal([call for call in fakes.calls if call.startswith("trackfile")], ["trackfile?albumId=10", "trackfile?albumId=11"], "the file lists asked")
-    expect_equal(case.state()["history"]["last_id"], 6, "last_id")
-    case.expect_logged("0 artist(s), 2 album(s): 3 file(s) written, 0 failed, 0 waiting")
+    case.expect_written(files[10], sibling, files[11], untagged)
+    expect_equal(case.genres[untagged], ["Electronic", "Rock"], "the genres of the untagged artist's file")
+    expect_equal(case.genres[unseen], ["Electronic;Rock"], "the genres of a file of an album that was not imported")
+    expect_equal([call for call in fakes.calls if call.startswith("trackfile")], ["trackfile?albumId=10", "trackfile?albumId=11", "trackfile?albumId=20"], "the file lists asked")
+    expect_equal(case.state()["history"]["last_id"], 7, "last_id")
+    expect_equal(case.state()["artists"], {"1": ["genre-_ost"]}, "the artists of the state: an untagged artist is not recorded")
+    case.expect_logged("0 artist(s), 3 album(s): 4 file(s) written, 0 failed, 0 waiting")
+    expect_equal(len(fakes.scans), 1, "the scans asked")
     case.run()
-    case.expect_written(files[10], sibling, files[11])
+    case.expect_written(files[10], sibling, files[11], untagged)
+
+    case = Case("an import of an untagged artist whose files are already clean writes nothing and logs nothing")
+    case.first_pass()
+    clean = [case.file(2, 20, "1.flac", ["Electronic", "Rock"]), case.file(2, 20, "2.mp3", ["Hip Hop/Rap"]), case.file(2, 20, "3.m4a", []), case.file(2, 20, "4.mp3", [""])]
+    case.record(1, "trackFileImported", 2, 20)
+    log = case.run()
+    expect_equal(case.read, clean, "the files read")
+    case.expect_written()
+    expect_equal(log, "", "the log")
+    expect_equal(len(fakes.scans), 0, "the scans asked")
+    expect_equal(case.state()["history"]["last_id"], 1, "last_id")
+    expect_equal(case.state()["retry_albums"], [], "the albums to try again")
+
+    case = Case("a file with a ';' of a tagged artist is cleaned and gets the artist's genres in one write; a second pass writes nothing")
+    case.first_pass()
+    case.tag("genre-_ost", 1)
+    case.tag("genre-soundtrack", 1)
+    joined = case.file(1, 10, "1.mp3", ["Electronic;Metal;Rock", "OST", "Soundtrack"])
+    numbered = case.file(1, 10, "2.mp3", ["(40)Art Rock;17;soundtrack"])
+    right = case.file(1, 10, "3.mp3", ["Classical", "OST", "Soundtrack"])
+    flac = case.file(1, 10, "4.flac", ["(Live);17;CR", "ost"])
+    case.run()
+    case.expect_written(joined, numbered, flac)
+    expect_equal(case.genres[joined], ["Electronic", "Metal", "Rock", "OST", "Soundtrack"], "the genres of the file with a ';'")
+    expect_equal(case.genres[numbered], ["Alt. Rock", "Art Rock", "Rock", "Soundtrack", "OST"], "the genres of the file with numbers")
+    expect_equal(case.genres[flac], ["(Live)", "Rock", "CR", "OST", "Soundtrack"], "the genres of the FLAC")
+    case.record(1, "trackFileRetagged", 1, 10)
+    log = case.run()
+    case.expect_written(joined, numbered, flac)
+    expect_equal(log, "", "the log of the second pass")
+    expect_equal(len(fakes.scans), 1, "the scans asked")
+
+    case = Case("a genre number that is not known is kept as it is and logged once a pass")
+    case.first_pass()
+    first = case.file(2, 20, "1.mp3", ["Rock;250"])
+    second = case.file(2, 20, "2.flac", ["250", "Rock"])
+    case.record(1, "trackFileImported", 2, 20)
+    case.run()
+    case.expect_written(first)
+    expect_equal(case.genres[first], ["Rock", "250"], "the genres of the MP3")
+    case.expect_logged(f"{first}: '250' holds a genre number mutagen does not know, it is kept as it is")
+    case.expect_logged("'250' holds a genre number")
+    case.record(2, "trackFileRetagged", 2, 20)
+    case.run()
+    case.expect_written(first)
+    case.expect_logged("'250' holds a genre number", 2)
 
     case = Case("a record already handled is not handled again though the fetch returns it; the fetch asks from the mark minus 10 minutes")
     case.tag("genre-_ost", 1)
@@ -505,18 +614,23 @@ try:
     case.first_pass()
     case.tag("genre-80", 1)
     case.tag("genre-_ost", 1)
+    case.tag("genre-_cr", 1)
     first = case.file(1, 10, "1.mp3", ["Rock"])
     second = case.file(1, 10, "2.mp3", ["OST"])
     flac = case.file(1, 10, "3.flac", ["Rock"])
-    case.unholdable = {first: ["80"], second: ["80"]}
+    other = case.file(1, 10, "4.flac", ["Pop"])
     case.run()
-    case.expect_written(first, flac)
-    expect_equal(case.genres[first], ["Rock", "OST"], "the genres of the MP3")
-    expect_equal(case.genres[flac], ["Rock", "80", "OST"], "the genres of the FLAC")
+    case.expect_written(first, flac, other)
+    expect_equal(case.genres[first], ["Rock", "OST"], "the genres of the MP3: neither the number nor the reference")
+    expect_equal(case.genres[flac], ["Rock", "CR", "OST"], "the genres of the FLAC: the reference, not the number")
     case.expect_logged("80: an MP3 genre frame cannot hold this genre")
+    case.expect_logged("CR: an MP3 genre frame cannot hold this genre")
+    case.expect_logged("80: a genre number is turned into the genre's name, it is not written to the files that are not MP3")
+    case.expect_logged("CR: a genre number", 0)
     case.tag("genre-hip-hop", 1)
     case.run()
     case.expect_logged("80: an MP3 genre frame cannot hold this genre", 2)
+    case.expect_logged("80: a genre number is turned into the genre's name", 2)
 
     case = Case("an answer of Lidarr cut short fails its artist alone")
     case.first_pass()
@@ -654,12 +768,17 @@ try:
     expect_equal(case.state()["retry_albums"], [], "the albums to try again")
     expect_equal(log, "", "the log")
 
-    case = Case("an album kept to try again is dropped when its artist has no genre any more")
+    case = Case("an album kept to try again is handled though its artist has no genre any more")
     case.write_state(retry_albums=[{"artistId": 1, "albumId": 10}])
-    case.file(1, 10, "1.flac", ["Rock"])
+    fresh = case.file(1, 10, "1.flac", ["Rock;Pop"], age=5)
     case.run()
-    expect_equal(case.state()["retry_albums"], [], "the albums to try again")
-    expect(not any(call.startswith("trackfile") for call in fakes.calls), f"no file list should be asked: {fakes.calls}")
+    case.expect_written()
+    expect_equal(case.state()["retry_albums"], [{"artistId": 1, "albumId": 10}], "the albums to try again, while its file waits")
+    case.age(fresh, 61)
+    case.run()
+    case.expect_written(fresh)
+    expect_equal(case.genres[fresh], ["Rock", "Pop"], "the genres of its file")
+    expect_equal(case.state()["retry_albums"], [], "the albums to try again, once written")
 
     case = Case("an unexpected answer for one album or one artist fails it alone, and the pass goes on")
     case.tag("genre-_ost", 1, 2, 3)
